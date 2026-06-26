@@ -881,6 +881,18 @@ config GENERIC_SCHED_CLOCK
 
 menu "Scheduler features"
 
+config CAPSCHED
+	bool "Capability scheduler scaffolding"
+	depends on EXPERT
+	default n
+	help
+	  Enable early CapSched-Linux scaffolding for scheduler capability
+	  modeling and prototype integration.
+
+	  This option does not enforce scheduler capabilities, isolate tasks or
+	  domains, provide a security boundary, or provide hypervisor-grade
+	  isolation.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
