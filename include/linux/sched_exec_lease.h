@@ -80,6 +80,42 @@ static inline bool sched_exec_lease_enabled(void)
 	return IS_ENABLED(CONFIG_SCHED_EXEC_LEASE);
 }
 
+/*
+ * P3 scheduler touch-point markers.
+ *
+ * These helpers deliberately do not validate, deny, retry, charge budget, or
+ * call a monitor. They only mark source locations that later reviewed patches
+ * may use as execution-lease edges.
+ */
+static inline void sched_exec_lease_prepare_wake(struct task_struct *p)
+{
+	(void)p;
+}
+
+static inline void sched_exec_lease_prepare_new_task(struct task_struct *p)
+{
+	(void)p;
+}
+
+static inline void sched_exec_lease_note_queued_move(struct task_struct *p,
+						     int dest_cpu)
+{
+	(void)p;
+	(void)dest_cpu;
+}
+
+static inline void sched_exec_lease_observe_tick(struct task_struct *donor)
+{
+	(void)donor;
+}
+
+static inline void sched_exec_lease_note_switch(struct task_struct *prev,
+						struct task_struct *next)
+{
+	(void)prev;
+	(void)next;
+}
+
 #ifdef CONFIG_SCHED_EXEC_LEASE
 void sched_exec_task_reset(struct task_struct *p);
 void sched_exec_task_prepare_fork(struct task_struct *p);

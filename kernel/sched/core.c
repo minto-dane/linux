@@ -2549,6 +2549,7 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 {
 	lockdep_assert_rq_held(rq);
 
+	sched_exec_lease_note_queued_move(p, new_cpu);
 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, new_cpu);
 	rq_unlock(rq, rf);
@@ -4354,6 +4355,7 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * TASK_WAKING such that we can unlock p->pi_lock before doing the
 		 * enqueue, such as ttwu_queue_wakelist().
 		 */
+		sched_exec_lease_prepare_wake(p);
 		WRITE_ONCE(p->__state, TASK_WAKING);
 
 		/*
@@ -4945,6 +4947,7 @@ void wake_up_new_task(struct task_struct *p)
 	int wake_flags = WF_FORK;
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
+	sched_exec_lease_prepare_new_task(p);
 	WRITE_ONCE(p->__state, TASK_RUNNING);
 	/*
 	 * Fork balancing, do it here and not earlier because:
@@ -5776,6 +5779,7 @@ void sched_tick(void)
 
 	rq_lock(rq, &rf);
 	donor = rq->donor;
+	sched_exec_lease_observe_tick(donor);
 
 	psi_account_irqtime(rq, donor, NULL);
 
@@ -7230,6 +7234,7 @@ keep_resched:
 
 		trace_sched_switch(preempt, prev, next, prev_state);
 
+		sched_exec_lease_note_switch(prev, next);
 		/* Also unlocks the rq: */
 		rq = context_switch(rq, prev, next, &rf);
 	} else {
