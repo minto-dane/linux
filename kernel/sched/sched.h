@@ -4122,6 +4122,7 @@ void move_queued_task_locked(struct rq *src_rq, struct rq *dst_rq, struct task_s
 	lockdep_assert_rq_held(src_rq);
 	lockdep_assert_rq_held(dst_rq);
 
+	(void)sched_exec_lease_validate_move_edge_locked(task, dst_rq->cpu);
 	sched_exec_lease_note_queued_move(task, dst_rq->cpu);
 	deactivate_task(src_rq, task, 0);
 	set_task_cpu(task, dst_rq->cpu);

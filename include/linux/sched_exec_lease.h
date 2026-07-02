@@ -75,6 +75,21 @@ struct sched_exec_task {
 struct sched_sealed_exec_token;
 struct sched_exec_memory_view;
 
+/*
+ * P4 validation vocabulary.
+ *
+ * P4 exposes the result type to scheduler call sites so future patches can
+ * replace allow-only helpers with real validation. In P4 itself every
+ * production helper must return ALLOW and scheduler code must not branch on the
+ * result.
+ */
+enum sched_exec_validation_result {
+	SCHED_EXEC_VALIDATION_ALLOW,
+	SCHED_EXEC_VALIDATION_RETRY,
+	SCHED_EXEC_VALIDATION_INELIGIBLE,
+	SCHED_EXEC_VALIDATION_QUARANTINE,
+};
+
 static inline bool sched_exec_lease_enabled(void)
 {
 	return IS_ENABLED(CONFIG_SCHED_EXEC_LEASE);
@@ -114,6 +129,42 @@ static inline void sched_exec_lease_note_switch(struct task_struct *prev,
 {
 	(void)prev;
 	(void)next;
+}
+
+/*
+ * P4 allow-only validation helpers.
+ *
+ * These helpers are deliberately side-effect free and allow-only. They do not
+ * deny, retry, mark ineligible, charge budget, allocate, sleep, call policy, or
+ * enter a monitor. The returned value is consumed only by future patches after
+ * separate validation.
+ */
+static inline enum sched_exec_validation_result
+sched_exec_lease_validate_run_edge(struct task_struct *prev,
+				   struct task_struct *next)
+{
+	(void)prev;
+	(void)next;
+
+	return SCHED_EXEC_VALIDATION_ALLOW;
+}
+
+static inline enum sched_exec_validation_result
+sched_exec_lease_validate_move_edge(struct task_struct *p, int dest_cpu)
+{
+	(void)p;
+	(void)dest_cpu;
+
+	return SCHED_EXEC_VALIDATION_ALLOW;
+}
+
+static inline enum sched_exec_validation_result
+sched_exec_lease_validate_move_edge_locked(struct task_struct *p, int dest_cpu)
+{
+	(void)p;
+	(void)dest_cpu;
+
+	return SCHED_EXEC_VALIDATION_ALLOW;
 }
 
 #ifdef CONFIG_SCHED_EXEC_LEASE

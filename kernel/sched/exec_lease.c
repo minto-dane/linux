@@ -24,13 +24,6 @@
  * call sites; this file intentionally exposes none.
  */
 
-enum sched_exec_validation_result {
-	SCHED_EXEC_VALIDATION_ALLOW,
-	SCHED_EXEC_VALIDATION_RETRY,
-	SCHED_EXEC_VALIDATION_INELIGIBLE,
-	SCHED_EXEC_VALIDATION_QUARANTINE,
-};
-
 /*
  * Linux-local domain shadow. This is only a label holder for future prototype
  * integration. It is not a monitor-backed DomainTag and is not proof that a

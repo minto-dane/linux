@@ -2549,6 +2549,7 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 {
 	lockdep_assert_rq_held(rq);
 
+	(void)sched_exec_lease_validate_move_edge(p, new_cpu);
 	sched_exec_lease_note_queued_move(p, new_cpu);
 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, new_cpu);
@@ -7195,6 +7196,7 @@ picked:
 keep_resched:
 	rq->last_seen_need_resched_ns = 0;
 
+	(void)sched_exec_lease_validate_run_edge(prev, next);
 	is_switch = prev != next;
 	if (likely(is_switch)) {
 		rq->nr_switches++;
