@@ -37,6 +37,7 @@
 #include <linux/sched/coredump.h>
 #include <linux/sched/exec_state.h>
 #include <linux/sched/signal.h>
+#include <linux/sched_exec_lease.h>
 #include <linux/sched/numa_balancing.h>
 #include <linux/sched/task.h>
 #include <linux/pagemap.h>
@@ -1167,6 +1168,7 @@ int begin_new_exec(struct linux_binprm * bprm)
 	retval = exec_mmap(bprm);
 	if (retval)
 		goto out;
+	sched_exec_task_commit_exec(me);
 
 	bprm->mm = NULL;
 

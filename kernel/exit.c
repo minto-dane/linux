@@ -10,6 +10,7 @@
 #include <linux/sched/autogroup.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/stat.h>
+#include <linux/sched_exec_lease.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/cputime.h>
@@ -944,6 +945,7 @@ void __noreturn do_exit(long code)
 	io_uring_files_cancel();
 	sched_mm_cid_exit(tsk);
 	exit_signals(tsk);  /* sets PF_EXITING */
+	sched_exec_task_exit(tsk);
 
 	seccomp_filter_release(tsk);
 

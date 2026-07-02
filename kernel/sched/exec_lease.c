@@ -7,9 +7,12 @@
  * scheduler behavior.
  *
  * The scaffold keeps all execution-lease objects opaque. No scheduler hook,
- * endpoint hook, monitor activation, task layout change, or user ABI lives here.
+ * endpoint hook, monitor activation, or user ABI lives here. The task-local
+ * identity shadow added by P2 is Linux-local state only and does not grant or
+ * enforce authority.
  */
 
+#include <linux/sched.h>
 #include <linux/sched_exec_lease.h>
 
 /*
@@ -77,4 +80,46 @@ static inline enum sched_exec_validation_result
 sched_exec_allow_all_validation(void)
 {
 	return SCHED_EXEC_VALIDATION_ALLOW;
+}
+
+#define SCHED_EXEC_DEFAULT_DOMAIN_ID		0
+#define SCHED_EXEC_DEFAULT_DOMAIN_EPOCH		0
+#define SCHED_EXEC_TASK_F_EXITING		(1UL << 0)
+#define SCHED_EXEC_GENERATION_MAX		(~(sched_exec_generation_t)0)
+
+static sched_exec_generation_t
+sched_exec_generation_next(sched_exec_generation_t generation)
+{
+	if (generation == SCHED_EXEC_GENERATION_MAX)
+		return generation;
+
+	return generation + 1;
+}
+
+void sched_exec_task_reset(struct task_struct *p)
+{
+	p->sched_exec = (struct sched_exec_task) {
+		.domain_id = SCHED_EXEC_DEFAULT_DOMAIN_ID,
+		.domain_epoch = SCHED_EXEC_DEFAULT_DOMAIN_EPOCH,
+	};
+}
+
+void sched_exec_task_prepare_fork(struct task_struct *p)
+{
+	p->sched_exec = (struct sched_exec_task) {
+		.domain_id = SCHED_EXEC_DEFAULT_DOMAIN_ID,
+		.domain_epoch = SCHED_EXEC_DEFAULT_DOMAIN_EPOCH,
+		.task_generation = sched_exec_generation_next(0),
+	};
+}
+
+void sched_exec_task_commit_exec(struct task_struct *p)
+{
+	p->sched_exec.exec_generation =
+		sched_exec_generation_next(p->sched_exec.exec_generation);
+}
+
+void sched_exec_task_exit(struct task_struct *p)
+{
+	p->sched_exec.flags |= SCHED_EXEC_TASK_F_EXITING;
 }

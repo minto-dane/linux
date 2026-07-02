@@ -32,6 +32,7 @@
 #include <linux/refcount_types.h>
 #include <linux/resource.h>
 #include <linux/latencytop.h>
+#include <linux/sched_exec_lease.h>
 #include <linux/sched/prio.h>
 #include <linux/sched/types.h>
 #include <linux/signal_types.h>
@@ -972,6 +973,9 @@ struct task_struct {
 	struct mm_struct		*active_mm;
 
 	struct task_exec_state __rcu	*exec_state;
+#ifdef CONFIG_SCHED_EXEC_LEASE
+	struct sched_exec_task		sched_exec;
+#endif
 
 	int				exit_state;
 	int				exit_code;

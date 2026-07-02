@@ -22,6 +22,8 @@ typedef u64 sched_exec_epoch_t;
 typedef u64 sched_exec_generation_t;
 typedef u64 sched_exec_budget_amount_t;
 
+struct task_struct;
+
 /*
  * Domain identity and local Linux shadows.
  *
@@ -50,6 +52,21 @@ struct sched_thread_control_grant;
 struct sched_control_grant;
 
 /*
+ * Linux-local task identity shadow.
+ *
+ * This value is not authority. It gives later execution-lease validation a
+ * task-local identity anchor without granting runnable, budget, spawn,
+ * endpoint, memory, device, or monitor rights.
+ */
+struct sched_exec_task {
+	sched_exec_domain_id_t		domain_id;
+	sched_exec_epoch_t		domain_epoch;
+	sched_exec_generation_t		task_generation;
+	sched_exec_generation_t		exec_generation;
+	unsigned long			flags;
+};
+
+/*
  * Monitor placeholders.
  *
  * These names are not Linux-only security claims. They are opaque placeholders
@@ -62,5 +79,17 @@ static inline bool sched_exec_lease_enabled(void)
 {
 	return IS_ENABLED(CONFIG_SCHED_EXEC_LEASE);
 }
+
+#ifdef CONFIG_SCHED_EXEC_LEASE
+void sched_exec_task_reset(struct task_struct *p);
+void sched_exec_task_prepare_fork(struct task_struct *p);
+void sched_exec_task_commit_exec(struct task_struct *p);
+void sched_exec_task_exit(struct task_struct *p);
+#else
+static inline void sched_exec_task_reset(struct task_struct *p) {}
+static inline void sched_exec_task_prepare_fork(struct task_struct *p) {}
+static inline void sched_exec_task_commit_exec(struct task_struct *p) {}
+static inline void sched_exec_task_exit(struct task_struct *p) {}
+#endif
 
 #endif /* _LINUX_SCHED_EXEC_LEASE_H */
