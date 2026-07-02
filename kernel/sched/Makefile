@@ -40,4 +40,4 @@ obj-y += core.o
 obj-y += fair.o
 obj-y += build_policy.o
 obj-y += build_utility.o
-obj-$(CONFIG_CAPSCHED) += capsched.o
+obj-$(CONFIG_SCHED_EXEC_LEASE) += exec_lease.o

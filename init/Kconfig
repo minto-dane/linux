@@ -881,15 +881,15 @@ config GENERIC_SCHED_CLOCK
 
 menu "Scheduler features"
 
-config CAPSCHED
-	bool "Capability scheduler scaffolding"
+config SCHED_EXEC_LEASE
+	bool "Scheduler execution lease scaffolding"
 	depends on EXPERT
 	default n
 	help
-	  Enable early CapSched-Linux scaffolding for scheduler capability
-	  modeling and prototype integration.
+	  Enable early DomainLease-Linux scheduler execution lease scaffolding
+	  for modeling and prototype integration.
 
-	  This option does not enforce scheduler capabilities, isolate tasks or
+	  This option does not enforce execution leases, isolate tasks or
 	  domains, provide a security boundary, or provide hypervisor-grade
 	  isolation.
 
