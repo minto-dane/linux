@@ -6146,7 +6146,7 @@ __pick_next_task(struct rq *rq, struct rq_flags *rf)
 	if (likely(!sched_class_above(rq->donor->sched_class, &fair_sched_class) &&
 		   rq->nr_running == rq->cfs.h_nr_queued)) {
 
-		p = pick_task_fair(rq, rf);
+		p = pick_task_fair_sched_exec_lease(rq, rf);
 		if (unlikely(p == RETRY_TASK))
 			goto restart;
 

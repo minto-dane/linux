@@ -941,6 +941,247 @@ int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	return vruntime_eligible(cfs_rq, se->vruntime);
 }
 
+#ifdef CONFIG_SCHED_EXEC_LEASE
+/*
+ * P5A-R candidate state.
+ *
+ * This is intentionally attempt-local and disabled by default. The static key
+ * has no enable site in this patch, so 0009 only drafts the ordinary-CFS
+ * denial shape. Runtime denial correctness and CFS deny-and-repick correctness
+ * remain unaccepted until separate negative runtime validation exists.
+ */
+#define SCHED_EXEC_CFS_DENIED_CAPACITY	1
+#define SCHED_EXEC_CFS_RETRY_LIMIT	1
+
+static DEFINE_STATIC_KEY_FALSE(sched_exec_cfs_candidate_key);
+
+struct sched_exec_cfs_identity {
+	struct task_struct		*task;
+	sched_exec_generation_t		task_generation;
+	sched_exec_generation_t		exec_generation;
+	sched_exec_epoch_t		domain_epoch;
+	sched_exec_epoch_t		grant_epoch;
+};
+
+struct sched_exec_cfs_pick_state {
+	int				cpu;
+	unsigned int			attempt_epoch;
+	unsigned int			retry_count;
+	unsigned int			denied_count;
+	bool				enabled;
+	bool				blocked_on_denied;
+	struct sched_entity		*blocked_group;
+	struct sched_exec_cfs_identity	denied[SCHED_EXEC_CFS_DENIED_CAPACITY];
+};
+
+static inline void
+sched_exec_cfs_snapshot_identity(struct task_struct *p,
+				 struct sched_exec_cfs_identity *id)
+{
+	*id = (struct sched_exec_cfs_identity) {
+		.task = p,
+		.task_generation = p->sched_exec.task_generation,
+		.exec_generation = p->sched_exec.exec_generation,
+		.domain_epoch = p->sched_exec.domain_epoch,
+		.grant_epoch = 0,
+	};
+}
+
+static inline bool
+sched_exec_cfs_same_identity(const struct sched_exec_cfs_identity *a,
+			     const struct sched_exec_cfs_identity *b)
+{
+	return a->task == b->task &&
+	       a->task_generation == b->task_generation &&
+	       a->exec_generation == b->exec_generation &&
+	       a->domain_epoch == b->domain_epoch &&
+	       a->grant_epoch == b->grant_epoch;
+}
+
+static inline bool
+sched_exec_cfs_pick_enabled(struct rq *rq)
+{
+	return static_branch_unlikely(&sched_exec_cfs_candidate_key) &&
+	       !scx_enabled() && !sched_core_enabled(rq) && !sched_proxy_exec();
+}
+
+static inline void
+sched_exec_cfs_pick_init(struct sched_exec_cfs_pick_state *pick,
+			 struct rq *rq)
+{
+	*pick = (struct sched_exec_cfs_pick_state) {
+		.cpu = rq->cpu,
+		.attempt_epoch = 1,
+		.enabled = sched_exec_cfs_pick_enabled(rq),
+	};
+}
+
+static inline bool
+sched_exec_cfs_pick_active(struct sched_exec_cfs_pick_state *pick)
+{
+	return pick && pick->enabled;
+}
+
+static inline bool
+sched_exec_cfs_entity_denied(struct sched_exec_cfs_pick_state *pick,
+			     struct sched_entity *se)
+{
+	struct sched_exec_cfs_identity candidate;
+	unsigned int i;
+
+	if (!se || !sched_exec_cfs_pick_active(pick))
+		return false;
+	if (!entity_is_task(se))
+		goto blocked_group;
+
+	sched_exec_cfs_snapshot_identity(task_of(se), &candidate);
+	for (i = 0; i < pick->denied_count; i++) {
+		if (sched_exec_cfs_same_identity(&candidate, &pick->denied[i])) {
+			pick->blocked_on_denied = true;
+			return true;
+		}
+	}
+
+blocked_group:
+	if (pick->blocked_group == se) {
+		pick->blocked_on_denied = true;
+		return true;
+	}
+
+	return false;
+}
+
+static inline bool
+sched_exec_cfs_entity_pickable(struct sched_exec_cfs_pick_state *pick,
+			       struct sched_entity *se)
+{
+	return !sched_exec_cfs_entity_denied(pick, se);
+}
+
+static inline enum sched_exec_validation_result
+sched_exec_cfs_validate_candidate(struct sched_exec_cfs_pick_state *pick,
+				  struct task_struct *p)
+{
+	if (!sched_exec_cfs_pick_active(pick))
+		return SCHED_EXEC_VALIDATION_ALLOW;
+
+	/*
+	 * Deliberately narrow draft predicate: a non-default domain epoch with
+	 * no task generation is stale shadow state for this Linux-only slice.
+	 */
+	if (p->sched_exec.domain_epoch && !p->sched_exec.task_generation)
+		return SCHED_EXEC_VALIDATION_INELIGIBLE;
+
+	return SCHED_EXEC_VALIDATION_ALLOW;
+}
+
+static inline bool
+sched_exec_cfs_record_denial(struct sched_exec_cfs_pick_state *pick,
+			     struct task_struct *p)
+{
+	if (!sched_exec_cfs_pick_active(pick) ||
+	    pick->denied_count >= SCHED_EXEC_CFS_DENIED_CAPACITY)
+		return false;
+
+	sched_exec_cfs_snapshot_identity(p, &pick->denied[pick->denied_count]);
+	pick->denied_count++;
+	return true;
+}
+
+static inline bool
+sched_exec_cfs_record_blocked_group(struct sched_exec_cfs_pick_state *pick,
+				    struct sched_entity *se)
+{
+	if (!sched_exec_cfs_pick_active(pick) || !se || entity_is_task(se) ||
+	    pick->blocked_group)
+		return false;
+
+	pick->blocked_group = se;
+	return true;
+}
+
+static inline bool
+sched_exec_cfs_retry_available(struct sched_exec_cfs_pick_state *pick)
+{
+	if (!sched_exec_cfs_pick_active(pick) ||
+	    pick->retry_count >= SCHED_EXEC_CFS_RETRY_LIMIT)
+		return false;
+
+	pick->retry_count++;
+	pick->attempt_epoch++;
+	pick->blocked_on_denied = false;
+	return true;
+}
+
+static inline bool
+sched_exec_cfs_blocked_on_denied(struct sched_exec_cfs_pick_state *pick)
+{
+	return sched_exec_cfs_pick_active(pick) && pick->blocked_on_denied;
+}
+
+static inline void
+sched_exec_cfs_clear_blocked_on_denied(struct sched_exec_cfs_pick_state *pick)
+{
+	if (sched_exec_cfs_pick_active(pick))
+		pick->blocked_on_denied = false;
+}
+#else
+struct sched_exec_cfs_pick_state {
+	int unused;
+};
+
+static inline void
+sched_exec_cfs_pick_init(struct sched_exec_cfs_pick_state *pick,
+			 struct rq *rq)
+{
+}
+
+static inline bool
+sched_exec_cfs_entity_pickable(struct sched_exec_cfs_pick_state *pick,
+			       struct sched_entity *se)
+{
+	return true;
+}
+
+static inline enum sched_exec_validation_result
+sched_exec_cfs_validate_candidate(struct sched_exec_cfs_pick_state *pick,
+				  struct task_struct *p)
+{
+	return SCHED_EXEC_VALIDATION_ALLOW;
+}
+
+static inline bool
+sched_exec_cfs_record_denial(struct sched_exec_cfs_pick_state *pick,
+			     struct task_struct *p)
+{
+	return false;
+}
+
+static inline bool
+sched_exec_cfs_record_blocked_group(struct sched_exec_cfs_pick_state *pick,
+				    struct sched_entity *se)
+{
+	return false;
+}
+
+static inline bool
+sched_exec_cfs_retry_available(struct sched_exec_cfs_pick_state *pick)
+{
+	return false;
+}
+
+static inline bool
+sched_exec_cfs_blocked_on_denied(struct sched_exec_cfs_pick_state *pick)
+{
+	return false;
+}
+
+static inline void
+sched_exec_cfs_clear_blocked_on_denied(struct sched_exec_cfs_pick_state *pick)
+{
+}
+#endif
+
 static inline u64 cfs_rq_min_slice(struct cfs_rq *cfs_rq)
 {
 	struct sched_entity *root = __pick_root_entity(cfs_rq);
@@ -1133,7 +1374,9 @@ static inline void cancel_protect_slice(struct sched_entity *se)
  *
  * Which allows tree pruning through eligibility.
  */
-static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
+static struct sched_entity *
+pick_eevdf(struct cfs_rq *cfs_rq, bool protect,
+	   struct sched_exec_cfs_pick_state *sched_exec_pick)
 {
 	struct rb_node *node = cfs_rq->tasks_timeline.rb_root.rb_node;
 	struct sched_entity *se = __pick_first_entity(cfs_rq);
@@ -1144,14 +1387,18 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 	 * We can safely skip eligibility check if there is only one entity
 	 * in this cfs_rq, saving some cycles.
 	 */
-	if (cfs_rq->nr_queued == 1)
-		return curr && curr->on_rq ? curr : se;
+	if (cfs_rq->nr_queued == 1) {
+		se = curr && curr->on_rq ? curr : se;
+		return sched_exec_cfs_entity_pickable(sched_exec_pick, se) ?
+		       se : NULL;
+	}
 
 	/*
 	 * Picking the ->next buddy will affect latency but not fairness.
 	 */
 	if (sched_feat(PICK_BUDDY) && protect &&
-	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next)) {
+	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next) &&
+	    sched_exec_cfs_entity_pickable(sched_exec_pick, cfs_rq->next)) {
 		/* ->next will never be delayed */
 		WARN_ON_ONCE(cfs_rq->next->sched_delayed);
 		return cfs_rq->next;
@@ -1160,11 +1407,13 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 	if (curr && (!curr->on_rq || !entity_eligible(cfs_rq, curr)))
 		curr = NULL;
 
-	if (curr && protect && protect_slice(curr))
+	if (curr && protect && protect_slice(curr) &&
+	    sched_exec_cfs_entity_pickable(sched_exec_pick, curr))
 		return curr;
 
 	/* Pick the leftmost entity if it's eligible */
-	if (se && entity_eligible(cfs_rq, se)) {
+	if (se && entity_eligible(cfs_rq, se) &&
+	    sched_exec_cfs_entity_pickable(sched_exec_pick, se)) {
 		best = se;
 		goto found;
 	}
@@ -1190,7 +1439,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 		 * entity, so check the current node since it is the one
 		 * with earliest deadline that might be eligible.
 		 */
-		if (entity_eligible(cfs_rq, se)) {
+		if (entity_eligible(cfs_rq, se) &&
+		    sched_exec_cfs_entity_pickable(sched_exec_pick, se)) {
 			best = se;
 			break;
 		}
@@ -1198,7 +1448,8 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 		node = node->rb_right;
 	}
 found:
-	if (!best || (curr && entity_before(curr, best)))
+	if (curr && sched_exec_cfs_entity_pickable(sched_exec_pick, curr) &&
+	    (!best || entity_before(curr, best)))
 		best = curr;
 
 	return best;
@@ -6373,11 +6624,14 @@ static int dequeue_entities(struct rq *rq, struct sched_entity *se, int flags);
  * 4) do not run the "skip" process, if something else is available
  */
 static struct sched_entity *
-pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq, bool protect)
+pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq, bool protect,
+		 struct sched_exec_cfs_pick_state *sched_exec_pick)
 {
 	struct sched_entity *se;
 
-	se = pick_eevdf(cfs_rq, protect);
+	se = pick_eevdf(cfs_rq, protect, sched_exec_pick);
+	if (!se)
+		return NULL;
 	if (se->sched_delayed) {
 		dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*
@@ -9882,7 +10136,8 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 	}
 
 pick:
-	nse = pick_next_entity(rq, cfs_rq, preempt_action != PREEMPT_WAKEUP_SHORT);
+	nse = pick_next_entity(rq, cfs_rq,
+			       preempt_action != PREEMPT_WAKEUP_SHORT, NULL);
 	/* If @p has become the most eligible task, force preemption */
 	if (nse == pse)
 		goto preempt;
@@ -9909,9 +10164,12 @@ preempt:
 	resched_curr_lazy(rq);
 }
 
-struct task_struct *pick_task_fair(struct rq *rq, struct rq_flags *rf)
+static struct task_struct *
+__pick_task_fair(struct rq *rq, struct rq_flags *rf,
+		 struct sched_exec_cfs_pick_state *sched_exec_pick)
 	__must_hold(__rq_lockp(rq))
 {
+	struct sched_entity *parent;
 	struct sched_entity *se;
 	struct cfs_rq *cfs_rq;
 	struct task_struct *p;
@@ -9924,19 +10182,36 @@ again:
 		goto idle;
 
 	throttled = false;
+	parent = NULL;
 
 	do {
 		/* Might not have done put_prev_entity() */
 		if (cfs_rq->curr && cfs_rq->curr->on_rq)
 			update_curr(cfs_rq);
 
-		se = pick_next_entity(rq, cfs_rq, true);
-		if (!se)
+		se = pick_next_entity(rq, cfs_rq, true, sched_exec_pick);
+		if (!se) {
+			if (sched_exec_cfs_blocked_on_denied(sched_exec_pick)) {
+				if (sched_exec_cfs_record_blocked_group(sched_exec_pick,
+									parent) &&
+				    sched_exec_cfs_retry_available(sched_exec_pick))
+					goto again;
+				goto idle;
+			}
 			goto again;
+		}
+		sched_exec_cfs_clear_blocked_on_denied(sched_exec_pick);
+		parent = se;
 		cfs_rq = group_cfs_rq(se);
 	} while (cfs_rq);
 
 	p = task_of(se);
+	if (sched_exec_cfs_validate_candidate(sched_exec_pick, p) !=
+	    SCHED_EXEC_VALIDATION_ALLOW) {
+		if (sched_exec_cfs_record_denial(sched_exec_pick, p))
+			goto again;
+		goto idle;
+	}
 	if (unlikely(throttled))
 		task_throttle_setup_work(p);
 	return p;
@@ -9951,6 +10226,22 @@ idle:
 	if (new_tasks > 0)
 		goto again;
 	return NULL;
+}
+
+struct task_struct *pick_task_fair(struct rq *rq, struct rq_flags *rf)
+	__must_hold(__rq_lockp(rq))
+{
+	return __pick_task_fair(rq, rf, NULL);
+}
+
+struct task_struct *
+pick_task_fair_sched_exec_lease(struct rq *rq, struct rq_flags *rf)
+	__must_hold(__rq_lockp(rq))
+{
+	struct sched_exec_cfs_pick_state sched_exec_pick;
+
+	sched_exec_cfs_pick_init(&sched_exec_pick, rq);
+	return __pick_task_fair(rq, rf, &sched_exec_pick);
 }
 
 static struct task_struct *

@@ -2857,6 +2857,8 @@ static inline bool sched_fair_runnable(struct rq *rq)
 }
 
 extern struct task_struct *pick_task_fair(struct rq *rq, struct rq_flags *rf);
+extern struct task_struct *pick_task_fair_sched_exec_lease(struct rq *rq,
+							   struct rq_flags *rf);
 extern struct task_struct *pick_task_idle(struct rq *rq, struct rq_flags *rf);
 
 #define SCA_CHECK		0x01
