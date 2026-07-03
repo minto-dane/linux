@@ -15,6 +15,12 @@
  * The names below are deliberately type-only scaffolding. They document
  * authority boundaries that must remain separate; they do not define object
  * layouts, lifetime rules, validation, revocation, monitor state, or ABI.
+ *
+ * P5A0.P1 is only a source-contract step. Future non-ALLOW statuses, denied
+ * receipts, status plumbing, test hooks, or monitor roots must not become
+ * reachable behavior through this header without a later patch that proves
+ * caller settlement, retry/ineligibility safety, object lifetime, and claim
+ * scope.
  */
 
 typedef u64 sched_exec_domain_id_t;
@@ -82,6 +88,11 @@ struct sched_exec_memory_view;
  * replace allow-only helpers with real validation. In P4 itself every
  * production helper must return ALLOW and scheduler code must not branch on the
  * result.
+ *
+ * The non-ALLOW values are vocabulary only until a later behavior-changing gate
+ * proves that the selected task or moved task can be rejected without losing
+ * wakeups, corrupting placement, bypassing class/core/proxy settlement, or
+ * publishing a false protection claim.
  */
 enum sched_exec_validation_result {
 	SCHED_EXEC_VALIDATION_ALLOW,

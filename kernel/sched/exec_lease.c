@@ -10,6 +10,10 @@
  * endpoint hook, monitor activation, or user ABI lives here. The task-local
  * identity shadow added by P2 is Linux-local state only and does not grant or
  * enforce authority.
+ *
+ * P5A0.P1 is a source-contract boundary only. It must not add runtime status
+ * publication, denied receipts, monitor transitions, allocation, locking,
+ * refcount transfer, public ABI, or behavior-visible lifecycle changes.
  */
 
 #include <linux/sched.h>
@@ -89,6 +93,12 @@ sched_exec_generation_next(sched_exec_generation_t generation)
 	return generation + 1;
 }
 
+/*
+ * These lifecycle helpers are already called from fork, exec, and exit paths.
+ * Later no-behavior patches may document their contract, but must not change
+ * their statements, call graph, locking, refcount behavior, or externally
+ * visible task identity effects without reopening the lifecycle gate.
+ */
 void sched_exec_task_reset(struct task_struct *p)
 {
 	p->sched_exec = (struct sched_exec_task) {
