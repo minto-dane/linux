@@ -893,6 +893,19 @@ config SCHED_EXEC_LEASE
 	  domains, provide a security boundary, or provide hypervisor-grade
 	  isolation.
 
+config SCHED_EXEC_LEASE_CFS_DENY_TEST
+	bool "Test-only CFS execution lease denial harness"
+	depends on SCHED_EXEC_LEASE && DEBUG_KERNEL
+	default n
+	help
+	  Enable a synthetic ordinary-CFS denial harness for DomainLease-Linux
+	  validation. This option is test-only: it rejects tasks whose comm
+	  begins with "seldeny" in the draft CFS execution lease picker path.
+
+	  This option does not implement production execution leases, isolate
+	  tasks or domains, provide a security boundary, or provide
+	  hypervisor-grade isolation.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL

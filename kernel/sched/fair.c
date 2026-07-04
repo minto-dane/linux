@@ -47,6 +47,7 @@
 #include <linux/profile.h>
 #include <linux/psi.h>
 #include <linux/ratelimit.h>
+#include <linux/string.h>
 #include <linux/task_work.h>
 #include <linux/rbtree_augmented.h>
 
@@ -955,6 +956,28 @@ int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se)
 
 static DEFINE_STATIC_KEY_FALSE(sched_exec_cfs_candidate_key);
 
+#ifdef CONFIG_SCHED_EXEC_LEASE_CFS_DENY_TEST
+#define SCHED_EXEC_CFS_DENY_TEST_PREFIX	"seldeny"
+
+static bool sched_exec_cfs_test_denies(struct task_struct *p)
+{
+	return str_has_prefix(p->comm, SCHED_EXEC_CFS_DENY_TEST_PREFIX);
+}
+
+static int __init sched_exec_cfs_deny_test_init(void)
+{
+	static_branch_enable(&sched_exec_cfs_candidate_key);
+	pr_info("sched_exec_lease: enabled test-only CFS denial harness\n");
+	return 0;
+}
+late_initcall(sched_exec_cfs_deny_test_init);
+#else
+static bool sched_exec_cfs_test_denies(struct task_struct *p)
+{
+	return false;
+}
+#endif
+
 struct sched_exec_cfs_identity {
 	struct task_struct		*task;
 	sched_exec_generation_t		task_generation;
@@ -1064,6 +1087,9 @@ sched_exec_cfs_validate_candidate(struct sched_exec_cfs_pick_state *pick,
 {
 	if (!sched_exec_cfs_pick_active(pick))
 		return SCHED_EXEC_VALIDATION_ALLOW;
+
+	if (sched_exec_cfs_test_denies(p))
+		return SCHED_EXEC_VALIDATION_INELIGIBLE;
 
 	/*
 	 * Deliberately narrow draft predicate: a non-default domain epoch with
