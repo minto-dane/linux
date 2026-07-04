@@ -1340,6 +1340,34 @@ struct sched_entity *__pick_first_entity(struct cfs_rq *cfs_rq)
 	return __node_2_se(left);
 }
 
+static struct sched_entity *
+sched_exec_cfs_pickable_fallback(struct cfs_rq *cfs_rq,
+				 struct sched_entity *curr,
+				 struct sched_exec_cfs_pick_state *pick)
+{
+	struct sched_entity *best = NULL;
+	struct rb_node *node;
+
+	if (!sched_exec_cfs_blocked_on_denied(pick))
+		return NULL;
+
+	for (node = rb_first_cached(&cfs_rq->tasks_timeline); node;
+	     node = rb_next(node)) {
+		struct sched_entity *se = __node_2_se(node);
+
+		if (se == curr)
+			continue;
+		if (!entity_eligible(cfs_rq, se))
+			continue;
+		if (!sched_exec_cfs_entity_pickable(pick, se))
+			continue;
+		if (!best || entity_before(se, best))
+			best = se;
+	}
+
+	return best;
+}
+
 /*
  * Set the vruntime up to which an entity can run before looking
  * for another entity to pick.
@@ -1473,6 +1501,9 @@ pick_eevdf(struct cfs_rq *cfs_rq, bool protect,
 
 		node = node->rb_right;
 	}
+	if (!best)
+		best = sched_exec_cfs_pickable_fallback(cfs_rq, curr,
+							sched_exec_pick);
 found:
 	if (curr && sched_exec_cfs_entity_pickable(sched_exec_pick, curr) &&
 	    (!best || entity_before(curr, best)))
@@ -6663,6 +6694,7 @@ pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq, bool protect,
 		/*
 		 * Must not reference @se again, see __block_task().
 		 */
+		sched_exec_cfs_clear_blocked_on_denied(sched_exec_pick);
 		return NULL;
 	}
 	return se;
@@ -10244,6 +10276,9 @@ again:
 
 idle:
 	if (sched_core_enabled(rq))
+		return NULL;
+
+	if (sched_exec_cfs_blocked_on_denied(sched_exec_pick))
 		return NULL;
 
 	new_tasks = sched_balance_newidle(rq, rf);
