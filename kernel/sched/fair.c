@@ -1341,15 +1341,12 @@ struct sched_entity *__pick_first_entity(struct cfs_rq *cfs_rq)
 }
 
 static struct sched_entity *
-sched_exec_cfs_pickable_fallback(struct cfs_rq *cfs_rq,
-				 struct sched_entity *curr,
-				 struct sched_exec_cfs_pick_state *pick)
+sched_exec_cfs_pickable_scan(struct cfs_rq *cfs_rq, struct sched_entity *curr,
+			     struct sched_exec_cfs_pick_state *pick,
+			     bool require_eligible)
 {
 	struct sched_entity *best = NULL;
 	struct rb_node *node;
-
-	if (!sched_exec_cfs_blocked_on_denied(pick))
-		return NULL;
 
 	for (node = rb_first_cached(&cfs_rq->tasks_timeline); node;
 	     node = rb_next(node)) {
@@ -1357,7 +1354,7 @@ sched_exec_cfs_pickable_fallback(struct cfs_rq *cfs_rq,
 
 		if (se == curr)
 			continue;
-		if (!entity_eligible(cfs_rq, se))
+		if (require_eligible && !entity_eligible(cfs_rq, se))
 			continue;
 		if (!sched_exec_cfs_entity_pickable(pick, se))
 			continue;
@@ -1366,6 +1363,27 @@ sched_exec_cfs_pickable_fallback(struct cfs_rq *cfs_rq,
 	}
 
 	return best;
+}
+
+static struct sched_entity *
+sched_exec_cfs_pickable_fallback(struct cfs_rq *cfs_rq,
+				 struct sched_entity *curr,
+				 struct sched_exec_cfs_pick_state *pick)
+{
+	struct sched_entity *se;
+
+	if (!sched_exec_cfs_blocked_on_denied(pick))
+		return NULL;
+
+	se = sched_exec_cfs_pickable_scan(cfs_rq, curr, pick, true);
+	if (se)
+		return se;
+
+	/*
+	 * If denial hides the only eligible entity, idling can leave an allowed
+	 * runnable entity ineligible forever. Prefer allowed progress over idle.
+	 */
+	return sched_exec_cfs_pickable_scan(cfs_rq, curr, pick, false);
 }
 
 /*
