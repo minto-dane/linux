@@ -906,6 +906,19 @@ config SCHED_EXEC_LEASE_CFS_DENY_TEST
 	  tasks or domains, provide a security boundary, or provide
 	  hypervisor-grade isolation.
 
+config SCHED_EXEC_LEASE_LAYOUT_PROBE
+	bool "Build-only scheduler execution lease layout probe"
+	depends on SCHED_EXEC_LEASE && DEBUG_KERNEL
+	default n
+	help
+	  Build a scheduler-internal object that exposes SchedExecLease layout
+	  probe symbols for validation. The object is intended for build-time
+	  measurement of scheduler-private structures only.
+
+	  This option does not enforce execution leases, isolate tasks or
+	  domains, provide a security boundary, provide hypervisor-grade
+	  isolation, or define a userspace ABI.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
