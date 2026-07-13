@@ -919,6 +919,18 @@ config SCHED_EXEC_LEASE_LAYOUT_PROBE
 	  domains, provide a security boundary, provide hypervisor-grade
 	  isolation, or define a userspace ABI.
 
+config SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+	bool "Disposable scheduler execution lease layout candidate"
+	depends on SCHED_EXEC_LEASE_LAYOUT_PROBE
+	default n
+	help
+	  Add provisional scheduler-private fields used only to measure the
+	  P5A-R2 E2 layout candidate together with the build-only layout probe.
+
+	  This option is disposable measurement material. It does not enable
+	  picker behavior, rebuild state transitions, execution lease enforcement,
+	  a security boundary, a production ABI, or hypervisor-grade isolation.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL

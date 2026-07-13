@@ -587,6 +587,9 @@ struct sched_entity {
 	unsigned char			sched_delayed;
 	unsigned char			rel_deadline;
 	unsigned char			custom_slice;
+#ifdef CONFIG_SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+	unsigned char			sched_exec_summary_valid;
+#endif
 					/* hole */
 
 	u64				exec_start;
@@ -618,6 +621,9 @@ struct sched_entity {
 	 * Put into separate cache line so it does not
 	 * collide with read-mostly values above.
 	 */
+#ifdef CONFIG_SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+	u64				sched_exec_min_fresh_vruntime;
+#endif
 	struct sched_avg		avg;
 };
 

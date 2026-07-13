@@ -1369,6 +1369,10 @@ struct rq {
 #endif
 
 	atomic_t		nr_iowait;
+#ifdef CONFIG_SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+	unsigned char		sched_exec_summary_state;
+	u64			sched_exec_built_generation;
+#endif
 } __no_randomize_layout;
 
 #ifdef CONFIG_FAIR_GROUP_SCHED

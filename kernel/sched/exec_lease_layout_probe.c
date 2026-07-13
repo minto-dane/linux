@@ -65,6 +65,16 @@ SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_sched_entity_avg,
 			struct sched_entity, avg);
 SCHED_EXEC_SIZE_PROBE(sched_exec_lp_sched_entity_avg,
 		      ((struct sched_entity *)0)->avg);
+#ifdef CONFIG_SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_sched_entity_summary_valid,
+			struct sched_entity, sched_exec_summary_valid);
+SCHED_EXEC_SIZE_PROBE(sched_exec_lp_sched_entity_summary_valid,
+		      ((struct sched_entity *)0)->sched_exec_summary_valid);
+SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_sched_entity_summary_min,
+			struct sched_entity, sched_exec_min_fresh_vruntime);
+SCHED_EXEC_SIZE_PROBE(sched_exec_lp_sched_entity_summary_min,
+		      ((struct sched_entity *)0)->sched_exec_min_fresh_vruntime);
+#endif
 
 SCHED_EXEC_SIZE_PROBE(sched_exec_lp_cfs_rq, struct cfs_rq);
 SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_cfs_rq_tasks_timeline,
@@ -117,6 +127,16 @@ SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_rq_balance_callback,
 			struct rq, balance_callback);
 SCHED_EXEC_SIZE_PROBE(sched_exec_lp_rq_balance_callback,
 		      ((struct rq *)0)->balance_callback);
+#ifdef CONFIG_SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
+SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_rq_built_generation,
+			struct rq, sched_exec_built_generation);
+SCHED_EXEC_SIZE_PROBE(sched_exec_lp_rq_built_generation,
+		      ((struct rq *)0)->sched_exec_built_generation);
+SCHED_EXEC_OFFSET_PROBE(sched_exec_lp_rq_summary_state,
+			struct rq, sched_exec_summary_state);
+SCHED_EXEC_SIZE_PROBE(sched_exec_lp_rq_summary_state,
+		      ((struct rq *)0)->sched_exec_summary_state);
+#endif
 
 SCHED_EXEC_SIZE_PROBE(sched_exec_lp_task_struct,
 		      struct task_struct);
