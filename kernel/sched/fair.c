@@ -59,6 +59,10 @@
 #include "stats.h"
 #include "autogroup.h"
 
+#ifdef CONFIG_SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST
+#include <kunit/test.h>
+#endif
+
 /*
  * The initial- and re-scaling of tunables is configurable
  *
@@ -15827,3 +15831,932 @@ __init void init_sched_fair_class(void)
 	zalloc_cpumask_var(&nohz.idle_cpus_mask, GFP_NOWAIT);
 #endif
 }
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST
+
+/*
+ * Disposable E3 correctness prototype. Nothing outside this KUnit-only
+ * boundary calls these helpers.
+ */
+enum sched_exec_rebuild_state {
+	SCHED_EXEC_REBUILD_STALE,
+	SCHED_EXEC_REBUILD_REFRESHING,
+	SCHED_EXEC_REBUILD_FRESH,
+	SCHED_EXEC_REBUILD_BLOCKED,
+};
+
+struct sched_exec_rebuild_summary {
+	bool valid;
+	u64 min_vruntime;
+};
+
+struct sched_exec_rebuild_root {
+	struct sched_exec_rebuild_summary tree;
+	struct sched_exec_rebuild_summary curr;
+};
+
+#define SCHED_EXEC_REBUILD_AUDIT_CAPACITY 16
+
+struct sched_exec_rebuild_audit {
+	struct cfs_rq *cfs_rq;
+	struct sched_exec_rebuild_summary tree;
+	struct sched_exec_rebuild_summary curr;
+	struct sched_exec_rebuild_summary combined;
+};
+
+struct sched_exec_rebuild_test_ctx {
+	u64 *generation;
+	struct sched_exec_rebuild_summary (*leaf_summary)(struct sched_entity *se, void *private);
+	void *private;
+	unsigned int leaf_visits;
+	unsigned int audit_count;
+	struct sched_exec_rebuild_audit audit[SCHED_EXEC_REBUILD_AUDIT_CAPACITY];
+};
+
+static struct sched_exec_rebuild_summary sched_exec_rebuild_none(void)
+{
+	return (struct sched_exec_rebuild_summary) { };
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_rebuild_read(const struct sched_entity *se)
+{
+	return (struct sched_exec_rebuild_summary) {
+		.valid = se->sched_exec_summary_valid,
+		.min_vruntime = se->sched_exec_min_fresh_vruntime,
+	};
+}
+
+static void sched_exec_rebuild_write(struct sched_entity *se,
+				     struct sched_exec_rebuild_summary summary)
+{
+	se->sched_exec_summary_valid = summary.valid;
+	if (summary.valid)
+		se->sched_exec_min_fresh_vruntime = summary.min_vruntime;
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_rebuild_combine(struct sched_exec_rebuild_summary left,
+			   struct sched_exec_rebuild_summary right)
+{
+	if (!right.valid)
+		return left;
+	if (!left.valid)
+		return right;
+
+	left.min_vruntime = min_vruntime(left.min_vruntime, right.min_vruntime);
+	return left;
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_rebuild_local(struct sched_entity *se,
+			 struct sched_exec_rebuild_test_ctx *ctx)
+{
+	if (entity_is_task(se)) {
+		ctx->leaf_visits++;
+		return ctx->leaf_summary(se, ctx->private);
+	}
+
+	/* The child cfs_rq has already projected into this group entity. */
+	return sched_exec_rebuild_read(se);
+}
+
+static void sched_exec_rebuild_clear_cfs_rq(struct cfs_rq *cfs_rq)
+{
+	struct sched_entity *se, *next;
+
+	rbtree_postorder_for_each_entry_safe(se, next,
+					     &cfs_rq->tasks_timeline.rb_root,
+					     run_node)
+		se->sched_exec_summary_valid = 0;
+
+	if (cfs_rq->curr)
+		cfs_rq->curr->sched_exec_summary_valid = 0;
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_rebuild_cfs_rq(struct cfs_rq *cfs_rq,
+			  struct sched_exec_rebuild_test_ctx *ctx,
+			  struct sched_exec_rebuild_summary *tree_out,
+			  struct sched_exec_rebuild_summary *curr_out)
+{
+	struct sched_exec_rebuild_summary tree = sched_exec_rebuild_none();
+	struct sched_exec_rebuild_summary curr = sched_exec_rebuild_none();
+	struct sched_exec_rebuild_summary combined;
+	struct sched_entity *se, *next;
+
+	rbtree_postorder_for_each_entry_safe(se, next,
+					     &cfs_rq->tasks_timeline.rb_root,
+					     run_node) {
+		struct sched_exec_rebuild_summary summary;
+		struct sched_entity *child;
+
+		summary = sched_exec_rebuild_local(se, ctx);
+		if (se->run_node.rb_left) {
+			struct sched_exec_rebuild_summary child_summary;
+
+			child = __node_2_se(se->run_node.rb_left);
+			child_summary = sched_exec_rebuild_read(child);
+			summary = sched_exec_rebuild_combine(summary, child_summary);
+		}
+		if (se->run_node.rb_right) {
+			struct sched_exec_rebuild_summary child_summary;
+
+			child = __node_2_se(se->run_node.rb_right);
+			child_summary = sched_exec_rebuild_read(child);
+			summary = sched_exec_rebuild_combine(summary, child_summary);
+		}
+		sched_exec_rebuild_write(se, summary);
+	}
+
+	if (cfs_rq->tasks_timeline.rb_root.rb_node) {
+		se = __node_2_se(cfs_rq->tasks_timeline.rb_root.rb_node);
+		tree = sched_exec_rebuild_read(se);
+	}
+
+	if (cfs_rq->curr) {
+		curr = sched_exec_rebuild_local(cfs_rq->curr, ctx);
+		sched_exec_rebuild_write(cfs_rq->curr, curr);
+	}
+
+	combined = sched_exec_rebuild_combine(tree, curr);
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	if (cfs_rq_se(cfs_rq))
+		sched_exec_rebuild_write(cfs_rq_se(cfs_rq), combined);
+#endif
+
+	if (ctx->audit_count < ARRAY_SIZE(ctx->audit)) {
+		struct sched_exec_rebuild_audit *audit;
+
+		audit = &ctx->audit[ctx->audit_count++];
+		audit->cfs_rq = cfs_rq;
+		audit->tree = tree;
+		audit->curr = curr;
+		audit->combined = combined;
+	}
+
+	*tree_out = tree;
+	*curr_out = curr;
+	return combined;
+}
+
+static int sched_exec_rebuild_rq_test(struct rq *rq,
+				      struct sched_exec_rebuild_test_ctx *ctx,
+				      struct sched_exec_rebuild_root *root)
+{
+	struct sched_exec_rebuild_summary ignored;
+	struct cfs_rq *cfs_rq, *pos;
+	u64 target_generation, final_generation;
+	bool root_seen = false;
+
+	lockdep_assert_rq_held(rq);
+	ctx->leaf_visits = 0;
+	ctx->audit_count = 0;
+	/* Pairs with the test publisher's release store. */
+	target_generation = smp_load_acquire(ctx->generation);
+
+	if (target_generation == U64_MAX) {
+		rq->sched_exec_summary_state = SCHED_EXEC_REBUILD_BLOCKED;
+		return -EOVERFLOW;
+	}
+
+	rq->sched_exec_summary_state = SCHED_EXEC_REBUILD_REFRESHING;
+
+	/* Invalidate every old projection before rebuilding child to parent. */
+	for_each_leaf_cfs_rq_safe(rq, cfs_rq, pos) {
+		sched_exec_rebuild_clear_cfs_rq(cfs_rq);
+		root_seen |= cfs_rq == &rq->cfs;
+	}
+	if (!root_seen)
+		sched_exec_rebuild_clear_cfs_rq(&rq->cfs);
+
+	root_seen = false;
+	for_each_leaf_cfs_rq_safe(rq, cfs_rq, pos) {
+		sched_exec_rebuild_cfs_rq(cfs_rq, ctx, &ignored, &ignored);
+		root_seen |= cfs_rq == &rq->cfs;
+	}
+	if (!root_seen)
+		sched_exec_rebuild_cfs_rq(&rq->cfs, ctx, &ignored, &ignored);
+
+	root->tree = sched_exec_rebuild_none();
+	if (rq->cfs.tasks_timeline.rb_root.rb_node) {
+		struct sched_entity *se;
+
+		se = __node_2_se(rq->cfs.tasks_timeline.rb_root.rb_node);
+		root->tree = sched_exec_rebuild_read(se);
+	}
+	root->curr = rq->cfs.curr ? sched_exec_rebuild_read(rq->cfs.curr) :
+					  sched_exec_rebuild_none();
+
+	/* Pairs with a release store injected while the rebuild is active. */
+	final_generation = smp_load_acquire(ctx->generation);
+	if (final_generation != target_generation) {
+		rq->sched_exec_summary_state = final_generation == U64_MAX ?
+		SCHED_EXEC_REBUILD_BLOCKED : SCHED_EXEC_REBUILD_STALE;
+		return -EAGAIN;
+	}
+
+	rq->sched_exec_built_generation = target_generation;
+	rq->sched_exec_summary_state = SCHED_EXEC_REBUILD_FRESH;
+	return 0;
+}
+
+#define SCHED_EXEC_TEST_MAX_LEAVES 8
+#define SCHED_EXEC_TEST_MAX_GROUPS 4
+
+struct sched_exec_test_leaf {
+	struct sched_entity se;
+	struct cfs_rq *owner;
+	bool fresh;
+	bool in_tree;
+	bool is_current;
+	unsigned int visits;
+};
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+struct sched_exec_test_group {
+	struct cfs_tg_state state;
+	struct task_group tg;
+};
+#endif
+
+struct sched_exec_test_fixture {
+	struct rq rq;
+	struct sched_exec_test_leaf leaves[SCHED_EXEC_TEST_MAX_LEAVES];
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	struct sched_exec_test_group groups[SCHED_EXEC_TEST_MAX_GROUPS];
+#endif
+	unsigned int nr_leaves;
+	unsigned int nr_groups;
+	u64 generation;
+	unsigned int callback_visits;
+	unsigned int race_after_visit;
+	unsigned int race_bumps;
+	bool unknown_leaf;
+	struct sched_exec_rebuild_test_ctx ctx;
+};
+
+static struct sched_exec_rebuild_summary
+sched_exec_test_leaf_summary(struct sched_entity *se, void *private)
+{
+	struct sched_exec_test_fixture *fixture = private;
+	unsigned int i;
+
+	for (i = 0; i < fixture->nr_leaves; i++) {
+		struct sched_exec_test_leaf *leaf = &fixture->leaves[i];
+
+		if (&leaf->se != se)
+			continue;
+		leaf->visits++;
+		fixture->callback_visits++;
+		if (fixture->race_after_visit == fixture->callback_visits) {
+			unsigned int bump;
+			u64 generation = READ_ONCE(fixture->generation);
+
+			for (bump = 0; bump < fixture->race_bumps; bump++)
+				generation++;
+			/* Pairs with the prototype's final acquire load. */
+			smp_store_release(&fixture->generation, generation);
+		}
+		if (!leaf->fresh)
+			return sched_exec_rebuild_none();
+		return (struct sched_exec_rebuild_summary) {
+			.valid = true,
+			.min_vruntime = se->vruntime,
+		};
+	}
+
+	fixture->unknown_leaf = true;
+	return sched_exec_rebuild_none();
+}
+
+static void sched_exec_test_reset(struct sched_exec_test_fixture *fixture)
+{
+	memset(fixture, 0, sizeof(*fixture));
+	raw_spin_lock_init(&fixture->rq.__lock);
+	init_cfs_rq(&fixture->rq.cfs);
+	fixture->generation = 1;
+	fixture->ctx.generation = &fixture->generation;
+	fixture->ctx.leaf_summary = sched_exec_test_leaf_summary;
+	fixture->ctx.private = fixture;
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	fixture->rq.cfs.rq = &fixture->rq;
+	fixture->rq.cfs.tg = &root_task_group;
+	INIT_LIST_HEAD(&fixture->rq.leaf_cfs_rq_list);
+	fixture->rq.tmp_alone_branch = &fixture->rq.leaf_cfs_rq_list;
+	INIT_LIST_HEAD(&fixture->rq.cfs.leaf_cfs_rq_list);
+	fixture->rq.cfs.on_list = 1;
+	list_add_tail(&fixture->rq.cfs.leaf_cfs_rq_list,
+		      &fixture->rq.leaf_cfs_rq_list);
+#endif
+}
+
+static void sched_exec_test_init_leaf(struct sched_exec_test_fixture *fixture,
+				      unsigned int index,
+				      struct cfs_rq *cfs_rq,
+				      u64 deadline, u64 vruntime,
+				      bool fresh)
+{
+	struct sched_exec_test_leaf *leaf = &fixture->leaves[index];
+
+	memset(leaf, 0, sizeof(*leaf));
+	leaf->owner = cfs_rq;
+	leaf->fresh = fresh;
+	leaf->se.deadline = deadline;
+	leaf->se.vruntime = vruntime;
+	fixture->nr_leaves = max(fixture->nr_leaves, index + 1);
+}
+
+static void sched_exec_test_insert_leaf(struct sched_exec_test_fixture *fixture,
+					unsigned int index)
+{
+	struct sched_exec_test_leaf *leaf = &fixture->leaves[index];
+
+	rb_add_cached(&leaf->se.run_node, &leaf->owner->tasks_timeline,
+		      __entity_less);
+	leaf->in_tree = true;
+}
+
+static void sched_exec_test_remove_leaf(struct sched_exec_test_fixture *fixture,
+					unsigned int index)
+{
+	struct sched_exec_test_leaf *leaf = &fixture->leaves[index];
+
+	rb_erase_cached(&leaf->se.run_node, &leaf->owner->tasks_timeline);
+	RB_CLEAR_NODE(&leaf->se.run_node);
+	leaf->in_tree = false;
+}
+
+static void sched_exec_test_make_current(struct sched_exec_test_fixture *fixture,
+					 unsigned int index)
+{
+	struct sched_exec_test_leaf *leaf = &fixture->leaves[index];
+
+	leaf->owner->curr = &leaf->se;
+	leaf->is_current = true;
+}
+
+static void sched_exec_test_clear_current(struct sched_exec_test_fixture *fixture,
+					  unsigned int index)
+{
+	struct sched_exec_test_leaf *leaf = &fixture->leaves[index];
+
+	if (leaf->owner->curr == &leaf->se)
+		leaf->owner->curr = NULL;
+	leaf->is_current = false;
+}
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+static struct cfs_rq *
+sched_exec_test_add_group(struct sched_exec_test_fixture *fixture,
+			  struct cfs_rq *parent, u64 deadline)
+{
+	struct sched_exec_test_group *group;
+	struct cfs_rq *cfs_rq;
+	struct sched_entity *se;
+
+	group = &fixture->groups[fixture->nr_groups++];
+	memset(group, 0, sizeof(*group));
+	cfs_rq = &group->state.cfs_rq;
+	se = &group->state.se;
+	init_cfs_rq(cfs_rq);
+	cfs_rq->rq = &fixture->rq;
+	cfs_rq->tg = &group->tg;
+	group->tg.parent = parent->tg;
+	INIT_LIST_HEAD(&cfs_rq->leaf_cfs_rq_list);
+	cfs_rq->on_list = 1;
+	list_add_tail(&cfs_rq->leaf_cfs_rq_list,
+		      &parent->leaf_cfs_rq_list);
+
+	se->my_q = cfs_rq;
+	se->cfs_rq = parent;
+	se->parent = cfs_rq_se(parent);
+	se->deadline = deadline;
+	rb_add_cached(&se->run_node, &parent->tasks_timeline, __entity_less);
+	return cfs_rq;
+}
+#endif
+
+static int sched_exec_test_run(struct sched_exec_test_fixture *fixture,
+			       struct sched_exec_rebuild_root *root)
+{
+	unsigned int i;
+	int ret;
+
+	fixture->callback_visits = 0;
+	fixture->unknown_leaf = false;
+	for (i = 0; i < fixture->nr_leaves; i++)
+		fixture->leaves[i].visits = 0;
+
+	raw_spin_rq_lock(&fixture->rq);
+	ret = sched_exec_rebuild_rq_test(&fixture->rq, &fixture->ctx, root);
+	raw_spin_rq_unlock(&fixture->rq);
+	return ret;
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_test_oracle_add(struct sched_exec_rebuild_summary left,
+			   struct sched_exec_rebuild_summary right)
+{
+	if (!right.valid)
+		return left;
+	if (!left.valid)
+		return right;
+	if ((s64)(right.min_vruntime - left.min_vruntime) < 0)
+		left.min_vruntime = right.min_vruntime;
+	return left;
+}
+
+static struct sched_exec_rebuild_summary
+sched_exec_test_oracle_leaf(const struct sched_exec_test_leaf *leaf)
+{
+	if (!leaf->fresh)
+		return sched_exec_rebuild_none();
+	return (struct sched_exec_rebuild_summary) {
+		.valid = true,
+		.min_vruntime = leaf->se.vruntime,
+	};
+}
+
+static bool sched_exec_test_summary_equal(struct sched_exec_rebuild_summary left,
+					  struct sched_exec_rebuild_summary right)
+{
+	return left.valid == right.valid &&
+		(!left.valid || left.min_vruntime == right.min_vruntime);
+}
+
+static bool sched_exec_test_node_contains(const struct sched_entity *ancestor,
+					  const struct sched_entity *descendant)
+{
+	const struct rb_node *node = &descendant->run_node;
+
+	while (node) {
+		if (node == &ancestor->run_node)
+			return true;
+		node = rb_parent(node);
+	}
+	return false;
+}
+
+static bool sched_exec_test_verify_flat(struct sched_exec_test_fixture *fixture,
+					struct sched_exec_rebuild_root root)
+{
+	struct sched_exec_rebuild_summary tree = sched_exec_rebuild_none();
+	struct sched_exec_rebuild_summary curr = sched_exec_rebuild_none();
+	unsigned int i, j, expected_visits = 0;
+
+	if (fixture->unknown_leaf ||
+	    fixture->rq.sched_exec_summary_state != SCHED_EXEC_REBUILD_FRESH ||
+	    fixture->rq.sched_exec_built_generation != fixture->generation)
+		return false;
+
+	for (i = 0; i < fixture->nr_leaves; i++) {
+		struct sched_exec_test_leaf *leaf = &fixture->leaves[i];
+
+		if (leaf->in_tree) {
+			struct sched_exec_rebuild_summary node =
+				sched_exec_rebuild_none();
+			struct sched_exec_rebuild_summary actual;
+
+			for (j = 0; j < fixture->nr_leaves; j++) {
+				struct sched_exec_test_leaf *candidate =
+					&fixture->leaves[j];
+				struct sched_entity *ancestor = &leaf->se;
+				struct sched_entity *descendant_se = &candidate->se;
+				bool descendant;
+
+				descendant = sched_exec_test_node_contains(ancestor, descendant_se);
+				if (candidate->in_tree && descendant) {
+					struct sched_exec_rebuild_summary value;
+
+					value = sched_exec_test_oracle_leaf(candidate);
+					node = sched_exec_test_oracle_add(node, value);
+				}
+			}
+			actual = sched_exec_rebuild_read(&leaf->se);
+			if (!sched_exec_test_summary_equal(node, actual))
+				return false;
+			tree = sched_exec_test_oracle_add(tree, sched_exec_test_oracle_leaf(leaf));
+			expected_visits++;
+		}
+		if (leaf->is_current) {
+			curr = sched_exec_test_oracle_add(curr, sched_exec_test_oracle_leaf(leaf));
+			expected_visits++;
+		}
+		if (leaf->visits != (leaf->in_tree + leaf->is_current))
+			return false;
+	}
+
+	return fixture->ctx.leaf_visits == expected_visits &&
+		sched_exec_test_summary_equal(tree, root.tree) &&
+		sched_exec_test_summary_equal(curr, root.curr);
+}
+
+static bool sched_exec_test_next_permutation(unsigned int *values,
+					     unsigned int count)
+{
+	unsigned int i, j;
+
+	if (count < 2)
+		return false;
+	for (i = count - 1; i > 0 && values[i - 1] >= values[i]; i--)
+		;
+	if (!i)
+		return false;
+	for (j = count - 1; values[j] <= values[i - 1]; j--)
+		;
+	swap(values[i - 1], values[j]);
+	for (j = count - 1; i < j; i++, j--)
+		swap(values[i], values[j]);
+	return true;
+}
+
+static struct sched_exec_rebuild_audit *
+sched_exec_test_find_audit(struct sched_exec_test_fixture *fixture,
+			   struct cfs_rq *cfs_rq)
+{
+	unsigned int i;
+
+	for (i = 0; i < fixture->ctx.audit_count; i++)
+		if (fixture->ctx.audit[i].cfs_rq == cfs_rq)
+			return &fixture->ctx.audit[i];
+	return NULL;
+}
+
+static bool
+sched_exec_test_flat_case(struct sched_exec_test_fixture *fixture,
+			  unsigned int count, unsigned int mask, u64 base,
+			  const unsigned int *permutation)
+{
+	struct sched_exec_rebuild_root root;
+	unsigned int i;
+
+	sched_exec_test_reset(fixture);
+	for (i = 0; i < count; i++) {
+		struct cfs_rq *cfs_rq = &fixture->rq.cfs;
+		u64 deadline = i * 1024;
+		u64 vruntime = base + i * 29;
+		bool fresh = mask & BIT(i);
+
+		sched_exec_test_init_leaf(fixture, i, cfs_rq, deadline, vruntime, fresh);
+	}
+	for (i = 0; i < count; i++)
+		sched_exec_test_insert_leaf(fixture, permutation[i]);
+
+	return !sched_exec_test_run(fixture, &root) &&
+		sched_exec_test_verify_flat(fixture, root);
+}
+
+static bool
+sched_exec_test_all_flat_masks(struct sched_exec_test_fixture *fixture,
+			       unsigned int count,
+			       const unsigned int *permutation)
+{
+	static const u64 bases[] = { 0, S64_MAX - 64, U64_MAX - 64 };
+	unsigned int base_index, mask;
+
+	for (base_index = 0; base_index < ARRAY_SIZE(bases); base_index++)
+		for (mask = 0; mask < BIT(count); mask++)
+			if (!sched_exec_test_flat_case(fixture, count, mask,
+						       bases[base_index], permutation))
+				return false;
+	return true;
+}
+
+static void sched_exec_rebuild_empty_singleton_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_TRUE(test, sched_exec_test_verify_flat(fixture, root));
+
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, U64_MAX, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_TRUE(test, sched_exec_test_verify_flat(fixture, root));
+}
+
+static void sched_exec_rebuild_exhaustive_flat_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	unsigned int count, i;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+
+	for (count = 1; count <= 6; count++) {
+		unsigned int permutation[6];
+
+		for (i = 0; i < count; i++)
+			permutation[i] = i;
+		do {
+			bool passed;
+
+			passed = sched_exec_test_all_flat_masks(fixture, count, permutation);
+			if (!passed) {
+				KUNIT_FAIL(test, "flat oracle mismatch: n=%u", count);
+				return;
+			}
+		} while (sched_exec_test_next_permutation(permutation, count));
+	}
+}
+
+static void sched_exec_rebuild_tree_curr_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, 100, true);
+	sched_exec_test_init_leaf(fixture, 1, &fixture->rq.cfs, 2, 50, false);
+	sched_exec_test_init_leaf(fixture, 2, &fixture->rq.cfs, 3, 75, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	sched_exec_test_insert_leaf(fixture, 1);
+	sched_exec_test_make_current(fixture, 2);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_TRUE(test, sched_exec_test_verify_flat(fixture, root));
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+	KUNIT_EXPECT_EQ(test, root.curr.min_vruntime, 75ULL);
+}
+
+static void sched_exec_rebuild_groups_bottom_up_test(struct kunit *test)
+{
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	struct sched_exec_rebuild_audit *child_audit, *nested_audit;
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+	struct cfs_rq *child, *nested;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	child = sched_exec_test_add_group(fixture, &fixture->rq.cfs, 100);
+	nested = sched_exec_test_add_group(fixture, child, 50);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 200, 300, true);
+	sched_exec_test_init_leaf(fixture, 1, child, 200, 200, true);
+	sched_exec_test_init_leaf(fixture, 2, nested, 200, 100, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	sched_exec_test_insert_leaf(fixture, 1);
+	sched_exec_test_insert_leaf(fixture, 2);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	child_audit = sched_exec_test_find_audit(fixture, child);
+	nested_audit = sched_exec_test_find_audit(fixture, nested);
+	KUNIT_ASSERT_NOT_NULL(test, child_audit);
+	KUNIT_ASSERT_NOT_NULL(test, nested_audit);
+	KUNIT_EXPECT_TRUE(test, nested_audit->combined.valid);
+	KUNIT_EXPECT_EQ(test, nested_audit->combined.min_vruntime, 100ULL);
+	KUNIT_EXPECT_TRUE(test, child_audit->combined.valid);
+	KUNIT_EXPECT_EQ(test, child_audit->combined.min_vruntime, 100ULL);
+	KUNIT_EXPECT_TRUE(test, root.tree.valid);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+	KUNIT_EXPECT_EQ(test, fixture->ctx.leaf_visits, 3U);
+#else
+	KUNIT_FAIL(test, "CONFIG_FAIR_GROUP_SCHED is required");
+#endif
+}
+
+static void sched_exec_rebuild_invalid_child_test(struct kunit *test)
+{
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	struct sched_exec_rebuild_audit *child_audit;
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+	struct cfs_rq *child;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	child = sched_exec_test_add_group(fixture, &fixture->rq.cfs, 1);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 2, 200, true);
+	sched_exec_test_init_leaf(fixture, 1, child, 2, 100, false);
+	sched_exec_test_insert_leaf(fixture, 0);
+	sched_exec_test_insert_leaf(fixture, 1);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	child_audit = sched_exec_test_find_audit(fixture, child);
+	KUNIT_ASSERT_NOT_NULL(test, child_audit);
+	KUNIT_EXPECT_FALSE(test, child_audit->combined.valid);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 200ULL);
+
+	fixture->leaves[1].fresh = true;
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+#else
+	KUNIT_FAIL(test, "CONFIG_FAIR_GROUP_SCHED is required");
+#endif
+}
+
+static void sched_exec_rebuild_enqueue_dequeue_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+	unsigned int i;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	for (i = 0; i < 3; i++) {
+		sched_exec_test_init_leaf(fixture, i, &fixture->rq.cfs,
+					  i + 1, 100 + i * 100, true);
+		sched_exec_test_insert_leaf(fixture, i);
+	}
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+
+	sched_exec_test_remove_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, fixture->ctx.leaf_visits, 2U);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 200ULL);
+
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+}
+
+static void sched_exec_rebuild_current_transitions_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, 100, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+
+	sched_exec_test_remove_leaf(fixture, 0);
+	sched_exec_test_make_current(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_FALSE(test, root.tree.valid);
+	KUNIT_EXPECT_EQ(test, root.curr.min_vruntime, 100ULL);
+
+	fixture->leaves[0].se.vruntime = 250;
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, root.curr.min_vruntime, 250ULL);
+
+	sched_exec_test_clear_current(fixture, 0);
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 250ULL);
+}
+
+static void sched_exec_rebuild_cgroup_move_test(struct kunit *test)
+{
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	struct sched_exec_rebuild_audit *old_audit, *new_audit;
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+	struct cfs_rq *old_group, *new_group;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	old_group = sched_exec_test_add_group(fixture, &fixture->rq.cfs, 1);
+	new_group = sched_exec_test_add_group(fixture, &fixture->rq.cfs, 2);
+	sched_exec_test_init_leaf(fixture, 0, old_group, 1, 100, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+
+	sched_exec_test_remove_leaf(fixture, 0);
+	fixture->leaves[0].owner = new_group;
+	sched_exec_test_insert_leaf(fixture, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	old_audit = sched_exec_test_find_audit(fixture, old_group);
+	new_audit = sched_exec_test_find_audit(fixture, new_group);
+	KUNIT_ASSERT_NOT_NULL(test, old_audit);
+	KUNIT_ASSERT_NOT_NULL(test, new_audit);
+	KUNIT_EXPECT_FALSE(test, old_audit->combined.valid);
+	KUNIT_EXPECT_TRUE(test, new_audit->combined.valid);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+#else
+	KUNIT_FAIL(test, "CONFIG_FAIR_GROUP_SCHED is required");
+#endif
+}
+
+static void sched_exec_rebuild_migration_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *source, *destination;
+	struct sched_exec_rebuild_root root;
+
+	source = kunit_kzalloc(test, sizeof(*source), GFP_KERNEL);
+	destination = kunit_kzalloc(test, sizeof(*destination), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, source);
+	KUNIT_ASSERT_NOT_NULL(test, destination);
+	sched_exec_test_reset(source);
+	sched_exec_test_reset(destination);
+	sched_exec_test_init_leaf(source, 0, &source->rq.cfs, 1, 100, true);
+	sched_exec_test_insert_leaf(source, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(source, &root), 0);
+	KUNIT_EXPECT_TRUE(test, root.tree.valid);
+
+	sched_exec_test_remove_leaf(source, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(source, &root), 0);
+	KUNIT_EXPECT_FALSE(test, root.tree.valid);
+
+	sched_exec_test_init_leaf(destination, 0, &destination->rq.cfs,
+				  1, 100, true);
+	sched_exec_test_insert_leaf(destination, 0);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(destination, &root), 0);
+	KUNIT_EXPECT_TRUE(test, root.tree.valid);
+	KUNIT_EXPECT_EQ(test, root.tree.min_vruntime, 100ULL);
+}
+
+static void sched_exec_rebuild_publication_before_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, 100, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	/* Pairs with the prototype's initial acquire load. */
+	smp_store_release(&fixture->generation, 2);
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_built_generation, 2ULL);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_summary_state,
+			SCHED_EXEC_REBUILD_FRESH);
+}
+
+static void sched_exec_rebuild_publication_race_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, 100, true);
+	sched_exec_test_init_leaf(fixture, 1, &fixture->rq.cfs, 2, 200, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	sched_exec_test_insert_leaf(fixture, 1);
+	fixture->race_after_visit = 1;
+	fixture->race_bumps = 1;
+	KUNIT_EXPECT_EQ(test, sched_exec_test_run(fixture, &root), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_summary_state,
+			SCHED_EXEC_REBUILD_STALE);
+
+	fixture->race_after_visit = 1;
+	fixture->race_bumps = 3;
+	KUNIT_EXPECT_EQ(test, sched_exec_test_run(fixture, &root), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_summary_state,
+			SCHED_EXEC_REBUILD_STALE);
+
+	fixture->race_after_visit = 0;
+	fixture->race_bumps = 0;
+	KUNIT_ASSERT_EQ(test, sched_exec_test_run(fixture, &root), 0);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_built_generation,
+			fixture->generation);
+}
+
+static void sched_exec_rebuild_saturation_test(struct kunit *test)
+{
+	struct sched_exec_test_fixture *fixture;
+	struct sched_exec_rebuild_root root;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	sched_exec_test_reset(fixture);
+	sched_exec_test_init_leaf(fixture, 0, &fixture->rq.cfs, 1, 100, true);
+	sched_exec_test_insert_leaf(fixture, 0);
+	fixture->generation = U64_MAX;
+	KUNIT_EXPECT_EQ(test, sched_exec_test_run(fixture, &root), -EOVERFLOW);
+	KUNIT_EXPECT_EQ(test, fixture->rq.sched_exec_summary_state,
+			SCHED_EXEC_REBUILD_BLOCKED);
+	KUNIT_EXPECT_EQ(test, fixture->ctx.leaf_visits, 0U);
+}
+
+static struct kunit_case sched_exec_rebuild_test_cases[] = {
+	KUNIT_CASE(sched_exec_rebuild_empty_singleton_test),
+	KUNIT_CASE(sched_exec_rebuild_exhaustive_flat_test),
+	KUNIT_CASE(sched_exec_rebuild_tree_curr_test),
+	KUNIT_CASE(sched_exec_rebuild_groups_bottom_up_test),
+	KUNIT_CASE(sched_exec_rebuild_invalid_child_test),
+	KUNIT_CASE(sched_exec_rebuild_enqueue_dequeue_test),
+	KUNIT_CASE(sched_exec_rebuild_current_transitions_test),
+	KUNIT_CASE(sched_exec_rebuild_cgroup_move_test),
+	KUNIT_CASE(sched_exec_rebuild_migration_test),
+	KUNIT_CASE(sched_exec_rebuild_publication_before_test),
+	KUNIT_CASE(sched_exec_rebuild_publication_race_test),
+	KUNIT_CASE(sched_exec_rebuild_saturation_test),
+	{}
+};
+
+static struct kunit_suite sched_exec_rebuild_test_suite = {
+	.name = "sched_exec_lease_rebuild",
+	.test_cases = sched_exec_rebuild_test_cases,
+};
+
+kunit_test_suites(&sched_exec_rebuild_test_suite);
+
+#endif /* CONFIG_SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST */

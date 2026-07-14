@@ -931,6 +931,20 @@ config SCHED_EXEC_LEASE_LAYOUT_CANDIDATE
 	  picker behavior, rebuild state transitions, execution lease enforcement,
 	  a security boundary, a production ABI, or hypervisor-grade isolation.
 
+config SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST
+	bool "KUnit test for scheduler execution lease summary rebuild"
+	depends on SCHED_EXEC_LEASE_LAYOUT_CANDIDATE && KUNIT=y
+	default n
+	help
+	  Build a scheduler-internal KUnit prototype that reconstructs the
+	  disposable P5A-R2 summary fields from synthetic runqueues. The test is
+	  compiled in fair.c so it can exercise the actual private CFS rb-tree,
+	  current-entity, and group-hierarchy traversal primitives.
+
+	  This option does not connect the prototype to the scheduler picker,
+	  publish a production generation, queue rebuild work, enforce execution
+	  leases, define an ABI, or provide a security boundary.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
