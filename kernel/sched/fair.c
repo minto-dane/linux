@@ -63,6 +63,11 @@
 #include <kunit/test.h>
 #endif
 
+#ifdef CONFIG_SCHED_EXEC_LEASE_REBUILD_MEASURE_KUNIT_TEST
+#include <linux/slab.h>
+#include <linux/sort.h>
+#endif
+
 /*
  * The initial- and re-scaling of tunables is configurable
  *
@@ -16758,5 +16763,348 @@ static struct kunit_suite sched_exec_rebuild_test_suite = {
 };
 
 kunit_test_suites(&sched_exec_rebuild_test_suite);
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_REBUILD_MEASURE_KUNIT_TEST
+
+/* Disposable E4 lock-hold measurement; no live scheduler path calls it. */
+#define SCHED_EXEC_MEASURE_SAMPLES 10000U
+#define SCHED_EXEC_MEASURE_WARMUPS 256U
+#define SCHED_EXEC_MEASURE_CELL_COUNT 35U
+#define SCHED_EXEC_MEASURE_BASE_SLICE_NS 700000U
+
+struct sched_exec_measure_leaf {
+	struct sched_entity se;
+	bool fresh;
+};
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+struct sched_exec_measure_group {
+	struct cfs_tg_state state;
+	struct task_group tg;
+};
+#endif
+
+struct sched_exec_measure_fixture {
+	struct rq rq;
+	struct sched_exec_measure_leaf *leaves;
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	struct sched_exec_measure_group *groups;
+#endif
+	unsigned int nr_leaves;
+	unsigned int depth;
+	u64 generation;
+	int timed_error;
+	struct sched_exec_rebuild_test_ctx ctx;
+};
+
+struct sched_exec_measure_stats {
+	u64 minimum;
+	u64 p50;
+	u64 p95;
+	u64 p99;
+	u64 p999;
+	u64 maximum;
+};
+
+static struct sched_exec_rebuild_summary
+sched_exec_measure_leaf_summary(struct sched_entity *se, void *private)
+{
+	struct sched_exec_measure_leaf *leaf;
+
+	(void)private;
+	leaf = container_of(se, struct sched_exec_measure_leaf, se);
+	if (!leaf->fresh)
+		return sched_exec_rebuild_none();
+	return (struct sched_exec_rebuild_summary) {
+		.valid = true,
+		.min_vruntime = se->vruntime,
+	};
+}
+
+static void sched_exec_measure_fixture_destroy(struct sched_exec_measure_fixture *fixture)
+{
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	kvfree(fixture->groups);
+#endif
+	kvfree(fixture->leaves);
+}
+
+static int sched_exec_measure_fixture_init(struct sched_exec_measure_fixture *fixture,
+					   unsigned int nr_leaves,
+					   unsigned int depth)
+{
+	struct cfs_rq *owner;
+	unsigned int i;
+
+	memset(fixture, 0, sizeof(*fixture));
+	fixture->leaves = kvcalloc(max(nr_leaves, 1U),
+				   sizeof(*fixture->leaves), GFP_KERNEL);
+	if (!fixture->leaves)
+		return -ENOMEM;
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	fixture->groups = kvcalloc(max(depth, 1U),
+				   sizeof(*fixture->groups), GFP_KERNEL);
+	if (!fixture->groups)
+		return -ENOMEM;
+#else
+	if (depth)
+		return -EOPNOTSUPP;
+#endif
+
+	fixture->nr_leaves = nr_leaves;
+	fixture->depth = depth;
+	fixture->generation = 1;
+	fixture->ctx.generation = &fixture->generation;
+	fixture->ctx.leaf_summary = sched_exec_measure_leaf_summary;
+	fixture->ctx.private = fixture;
+	raw_spin_lock_init(&fixture->rq.__lock);
+	init_cfs_rq(&fixture->rq.cfs);
+	owner = &fixture->rq.cfs;
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	fixture->rq.cfs.rq = &fixture->rq;
+	fixture->rq.cfs.tg = &root_task_group;
+	INIT_LIST_HEAD(&fixture->rq.leaf_cfs_rq_list);
+	fixture->rq.tmp_alone_branch = &fixture->rq.leaf_cfs_rq_list;
+	INIT_LIST_HEAD(&fixture->rq.cfs.leaf_cfs_rq_list);
+	fixture->rq.cfs.on_list = 1;
+	list_add_tail(&fixture->rq.cfs.leaf_cfs_rq_list,
+		      &fixture->rq.leaf_cfs_rq_list);
+
+	for (i = 0; i < depth; i++) {
+		struct sched_exec_measure_group *group = &fixture->groups[i];
+		struct cfs_rq *child = &group->state.cfs_rq;
+		struct sched_entity *se = &group->state.se;
+
+		init_cfs_rq(child);
+		child->rq = &fixture->rq;
+		child->tg = &group->tg;
+		group->tg.parent = owner->tg;
+		INIT_LIST_HEAD(&child->leaf_cfs_rq_list);
+		child->on_list = 1;
+		list_add_tail(&child->leaf_cfs_rq_list,
+			      &owner->leaf_cfs_rq_list);
+
+		se->my_q = child;
+		se->cfs_rq = owner;
+		se->parent = cfs_rq_se(owner);
+		se->deadline = (u64)(depth - i) << 20;
+		rb_add_cached(&se->run_node, &owner->tasks_timeline,
+			      __entity_less);
+		owner = child;
+	}
+#endif
+
+	for (i = 0; i < nr_leaves; i++) {
+		struct sched_exec_measure_leaf *leaf = &fixture->leaves[i];
+
+		leaf->fresh = true;
+		leaf->se.deadline = (u64)i << 10;
+		leaf->se.vruntime = (u64)i * 29;
+		rb_add_cached(&leaf->se.run_node, &owner->tasks_timeline,
+			      __entity_less);
+	}
+	return 0;
+}
+
+static u64 sched_exec_measure_once(struct sched_exec_measure_fixture *fixture,
+				   bool rebuild)
+{
+	struct sched_exec_rebuild_root root;
+	unsigned long flags;
+	u64 start, end;
+	int ret = 0;
+
+	local_irq_save(flags);
+	start = local_clock();
+	raw_spin_rq_lock(&fixture->rq);
+	if (rebuild)
+		ret = sched_exec_rebuild_rq_test(&fixture->rq, &fixture->ctx,
+						 &root);
+	else
+		barrier();
+	raw_spin_rq_unlock(&fixture->rq);
+	end = local_clock();
+	local_irq_restore(flags);
+
+	if (ret && !fixture->timed_error)
+		fixture->timed_error = ret;
+	return end - start;
+}
+
+static int sched_exec_measure_u64_cmp(const void *left, const void *right)
+{
+	u64 a = *(const u64 *)left;
+	u64 b = *(const u64 *)right;
+
+	return (a > b) - (a < b);
+}
+
+static u64 sched_exec_measure_nearest_rank(u64 *samples, unsigned int count,
+					   unsigned int per_mille)
+{
+	u64 rank = DIV_ROUND_UP_ULL((u64)count * per_mille, 1000);
+
+	return samples[max_t(u64, rank, 1) - 1];
+}
+
+static struct sched_exec_measure_stats
+sched_exec_measure_summarize(u64 *samples, unsigned int count)
+{
+	sort(samples, count, sizeof(*samples), sched_exec_measure_u64_cmp, NULL);
+	return (struct sched_exec_measure_stats) {
+		.minimum = samples[0],
+		.p50 = sched_exec_measure_nearest_rank(samples, count, 500),
+		.p95 = sched_exec_measure_nearest_rank(samples, count, 950),
+		.p99 = sched_exec_measure_nearest_rank(samples, count, 990),
+		.p999 = sched_exec_measure_nearest_rank(samples, count, 999),
+		.maximum = samples[count - 1],
+	};
+}
+
+static void sched_exec_measure_emit(struct kunit *test, unsigned int nr_leaves,
+				    unsigned int depth,
+				    struct sched_exec_measure_stats control,
+				    struct sched_exec_measure_stats rebuild,
+				    struct sched_exec_measure_stats additional)
+{
+	kunit_info(test,
+		   "E4_RESULT q=%u d=%u n=%u w=%u race_ppm=0 c_min=%llu c_p50=%llu c_p95=%llu c_p99=%llu c_p999=%llu c_max=%llu r_min=%llu r_p50=%llu r_p95=%llu r_p99=%llu r_p999=%llu r_max=%llu a_min=%llu a_p50=%llu a_p95=%llu a_p99=%llu a_p999=%llu a_max=%llu",
+		   nr_leaves, depth, SCHED_EXEC_MEASURE_SAMPLES,
+		   SCHED_EXEC_MEASURE_WARMUPS,
+		   control.minimum, control.p50, control.p95, control.p99,
+		   control.p999, control.maximum, rebuild.minimum, rebuild.p50,
+		   rebuild.p95, rebuild.p99, rebuild.p999, rebuild.maximum,
+		   additional.minimum, additional.p50, additional.p95,
+		   additional.p99, additional.p999, additional.maximum);
+}
+
+static int sched_exec_measure_cell(struct kunit *test, unsigned int nr_leaves,
+				   unsigned int depth)
+{
+	struct sched_exec_measure_fixture *fixture = NULL;
+	struct sched_exec_measure_stats control_stats, rebuild_stats, add_stats;
+	u64 *control = NULL, *rebuild = NULL, *additional = NULL;
+	unsigned int i;
+	int ret;
+
+	fixture = kvzalloc_obj(*fixture, GFP_KERNEL);
+	if (!fixture)
+		return -ENOMEM;
+	ret = sched_exec_measure_fixture_init(fixture, nr_leaves, depth);
+	if (ret)
+		goto out;
+	control = kvcalloc(SCHED_EXEC_MEASURE_SAMPLES, sizeof(*control),
+			   GFP_KERNEL);
+	rebuild = kvcalloc(SCHED_EXEC_MEASURE_SAMPLES, sizeof(*rebuild),
+			   GFP_KERNEL);
+	additional = kvcalloc(SCHED_EXEC_MEASURE_SAMPLES, sizeof(*additional),
+			      GFP_KERNEL);
+	if (!control || !rebuild || !additional) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	(void)sched_exec_measure_once(fixture, true);
+	if (fixture->timed_error || fixture->ctx.leaf_visits != nr_leaves) {
+		ret = fixture->timed_error ?: -EUCLEAN;
+		goto out;
+	}
+
+	for (i = 0; i < SCHED_EXEC_MEASURE_WARMUPS; i++) {
+		if (i & 1) {
+			(void)sched_exec_measure_once(fixture, true);
+			(void)sched_exec_measure_once(fixture, false);
+		} else {
+			(void)sched_exec_measure_once(fixture, false);
+			(void)sched_exec_measure_once(fixture, true);
+		}
+	}
+
+	for (i = 0; i < SCHED_EXEC_MEASURE_SAMPLES; i++) {
+		if (i & 1) {
+			rebuild[i] = sched_exec_measure_once(fixture, true);
+			control[i] = sched_exec_measure_once(fixture, false);
+		} else {
+			control[i] = sched_exec_measure_once(fixture, false);
+			rebuild[i] = sched_exec_measure_once(fixture, true);
+		}
+		additional[i] = rebuild[i] > control[i] ?
+			rebuild[i] - control[i] : 0;
+		if (!(i & 255))
+			cond_resched();
+	}
+	if (fixture->timed_error) {
+		ret = fixture->timed_error;
+		goto out;
+	}
+
+	control_stats = sched_exec_measure_summarize(control,
+						     SCHED_EXEC_MEASURE_SAMPLES);
+	rebuild_stats = sched_exec_measure_summarize(rebuild,
+						     SCHED_EXEC_MEASURE_SAMPLES);
+	add_stats = sched_exec_measure_summarize(additional,
+						 SCHED_EXEC_MEASURE_SAMPLES);
+	sched_exec_measure_emit(test, nr_leaves, depth, control_stats,
+				rebuild_stats, add_stats);
+out:
+	kvfree(additional);
+	kvfree(rebuild);
+	kvfree(control);
+	if (fixture)
+		sched_exec_measure_fixture_destroy(fixture);
+	kvfree(fixture);
+	return ret;
+}
+
+static void sched_exec_rebuild_measure_matrix_test(struct kunit *test)
+{
+	static const unsigned int queue_sizes[] = { 0, 1, 8, 64, 256, 1024, 4096 };
+	static const unsigned int depths[] = { 0, 1, 4, 16, 64 };
+	unsigned int queue_index, depth_index, completed = 0;
+	unsigned int normalized_base_slice, runtime_base_slice;
+
+	normalized_base_slice = READ_ONCE(normalized_sysctl_sched_base_slice);
+	runtime_base_slice = READ_ONCE(sysctl_sched_base_slice);
+	KUNIT_ASSERT_EQ(test, normalized_base_slice,
+			SCHED_EXEC_MEASURE_BASE_SLICE_NS);
+	kunit_info(test,
+		   "E4_META cells=%u samples=%u warmups=%u base_slice_ns=%u runtime_base_slice_ns=%u tunable_scaling=%u online_cpus=%u p99_limit_ns=25000 max_limit_ns=50000 clock=local_clock",
+		   SCHED_EXEC_MEASURE_CELL_COUNT, SCHED_EXEC_MEASURE_SAMPLES,
+		   SCHED_EXEC_MEASURE_WARMUPS, normalized_base_slice,
+		   runtime_base_slice, READ_ONCE(sysctl_sched_tunable_scaling),
+		   num_online_cpus());
+
+	for (depth_index = 0; depth_index < ARRAY_SIZE(depths); depth_index++) {
+		for (queue_index = 0; queue_index < ARRAY_SIZE(queue_sizes);
+		     queue_index++) {
+			int ret;
+
+			ret = sched_exec_measure_cell(test, queue_sizes[queue_index],
+						      depths[depth_index]);
+			KUNIT_ASSERT_EQ_MSG(test, ret, 0,
+					    "measurement cell failed: q=%u d=%u",
+					    queue_sizes[queue_index],
+					    depths[depth_index]);
+			completed++;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, completed, SCHED_EXEC_MEASURE_CELL_COUNT);
+}
+
+static struct kunit_case sched_exec_rebuild_measure_test_cases[] = {
+	KUNIT_CASE_SLOW(sched_exec_rebuild_measure_matrix_test),
+	{}
+};
+
+static struct kunit_suite sched_exec_rebuild_measure_test_suite = {
+	.name = "sched_exec_lease_rebuild_measure",
+	.test_cases = sched_exec_rebuild_measure_test_cases,
+};
+
+kunit_test_suites(&sched_exec_rebuild_measure_test_suite);
+
+#endif /* CONFIG_SCHED_EXEC_LEASE_REBUILD_MEASURE_KUNIT_TEST */
 
 #endif /* CONFIG_SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST */

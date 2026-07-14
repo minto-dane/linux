@@ -945,6 +945,20 @@ config SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST
 	  publish a production generation, queue rebuild work, enforce execution
 	  leases, define an ABI, or provide a security boundary.
 
+config SCHED_EXEC_LEASE_REBUILD_MEASURE_KUNIT_TEST
+	bool "KUnit measurement of scheduler execution lease rebuild lock hold"
+	depends on SCHED_EXEC_LEASE_REBUILD_KUNIT_TEST && KUNIT=y
+	default n
+	help
+	  Measure the disposable rebuild prototype on synthetic scheduler-private
+	  runqueue fixtures while interrupts and the fixture rq lock are held. The
+	  test emits paired empty-control and rebuild timing distributions for the
+	  fixed P5A-R2 E4 queue-size and hierarchy-depth matrix.
+
+	  This option is non-production measurement material. It does not connect
+	  the rebuild to a live scheduler runqueue, picker, publisher, fanout,
+	  monitor, policy, userspace ABI, or security boundary.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
