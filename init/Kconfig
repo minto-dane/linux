@@ -919,6 +919,19 @@ config SCHED_EXEC_LEASE_LAYOUT_PROBE
 	  domains, provide a security boundary, provide hypervisor-grade
 	  isolation, or define a userspace ABI.
 
+config SCHED_EXEC_LEASE_BUCKET_LAYOUT_PROBE
+	bool "Build-only scheduler execution bucket layout probe"
+	depends on SCHED_EXEC_LEASE_LAYOUT_PROBE && SMP && FAIR_GROUP_SCHED
+	default n
+	help
+	  Build private bucket-local projection layouts and object-local size
+	  probes for DomainLease-Linux validation. This option creates no
+	  bucket object, scheduler hook, runtime branch, exported symbol, or ABI.
+
+	  This option does not enforce execution leases, isolate tasks or
+	  domains, provide a security boundary, provide hypervisor-grade
+	  isolation, or approve the measured layouts for production use.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
