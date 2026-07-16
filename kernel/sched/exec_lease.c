@@ -32,6 +32,11 @@
 #include <linux/completion.h>
 #include <linux/kthread.h>
 #include <linux/rcupdate.h>
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_BUCKET_MEASURE_KUNIT_TEST
+#include <linux/sched/clock.h>
+#include <linux/sort.h>
+#endif
 #endif
 
 #include "sched.h"
@@ -760,6 +765,32 @@ static void sched_exec_bucket_test_queue(struct sched_exec_bucket_test_proj *pro
 	sched_exec_bucket_test_note_queue(projection, queued, worker_starts);
 }
 
+static bool
+sched_exec_bucket_test_update_one_locked(struct sched_exec_bucket_test_proj *projection,
+					 u64 target_generation)
+{
+	struct sched_exec_bucket_test_bucket *bucket = projection->bucket;
+	struct sched_exec_bucket_test_rq *rq = projection->rq;
+
+	lockdep_assert_held(&bucket->layout.membership_lock);
+	if (bucket->layout.state == SCHED_EXEC_BUCKET_RETIRING ||
+	    bucket->layout.state == SCHED_EXEC_BUCKET_BLOCKED ||
+	    !READ_ONCE(rq->layout.accepting)) {
+		projection->layout.state = SCHED_EXEC_BUCKET_BLOCKED;
+		return false;
+	}
+
+	if (target_generation != bucket->layout.generation ||
+	    target_generation != projection->layout.desired_generation) {
+		projection->layout.state = SCHED_EXEC_BUCKET_STALE;
+		return false;
+	}
+
+	projection->layout.observed_generation = target_generation;
+	projection->layout.state = SCHED_EXEC_BUCKET_FRESH;
+	return true;
+}
+
 static int sched_exec_bucket_test_add(struct sched_exec_bucket_test_proj *projection,
 				      enum sched_exec_bucket_test_contribution_class class)
 {
@@ -934,14 +965,8 @@ static void sched_exec_bucket_test_proj_worker(struct work_struct *work)
 
 	raw_spin_lock(&rq->lock);
 	raw_spin_lock(&bucket->layout.membership_lock);
-	if (bucket->layout.state != SCHED_EXEC_BUCKET_RETIRING &&
-	    bucket->layout.state != SCHED_EXEC_BUCKET_BLOCKED &&
-	    rq->layout.accepting) {
-		projection->layout.observed_generation = target_generation;
-		projection->layout.state = SCHED_EXEC_BUCKET_FRESH;
-	} else {
-		projection->layout.state = SCHED_EXEC_BUCKET_BLOCKED;
-	}
+	sched_exec_bucket_test_update_one_locked(projection,
+						 target_generation);
 	raw_spin_unlock(&bucket->layout.membership_lock);
 	raw_spin_unlock(&rq->lock);
 
@@ -987,13 +1012,13 @@ static void sched_exec_bucket_test_proj_worker(struct work_struct *work)
 	}
 }
 
-static void sched_exec_bucket_test_settle_locked(struct sched_exec_bucket_test_proj *projection)
+static void
+sched_exec_bucket_test_settle_one_locked(struct sched_exec_bucket_test_proj *projection)
 {
 	struct sched_exec_bucket_test_bucket *bucket = projection->bucket;
 	struct sched_exec_bucket_test_rq *rq = projection->rq;
 	unsigned int class;
 
-	lockdep_assert_held(&rq->lock);
 	lockdep_assert_held(&bucket->layout.membership_lock);
 	for (class = 0; class < SCHED_EXEC_BUCKET_TEST_NR_CONTRIBUTIONS;
 	     class++) {
@@ -1011,6 +1036,12 @@ static void sched_exec_bucket_test_settle_locked(struct sched_exec_bucket_test_p
 		cpumask_clear_cpu(rq->id, bucket->layout.active_rqs);
 		rq->layout.active_projections--;
 	}
+}
+
+static void sched_exec_bucket_test_settle_locked(struct sched_exec_bucket_test_proj *projection)
+{
+	lockdep_assert_held(&projection->rq->lock);
+	sched_exec_bucket_test_settle_one_locked(projection);
 }
 
 static int
@@ -2296,6 +2327,958 @@ static struct kunit_suite sched_exec_bucket_test_suite = {
 };
 
 kunit_test_suites(&sched_exec_bucket_test_suite);
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_BUCKET_MEASURE_KUNIT_TEST
+
+#define SCHED_EXEC_BUCKET_MEASURE_WARMUP_PAIRS	256
+#define SCHED_EXEC_BUCKET_MEASURE_PAIRS		10000
+#define SCHED_EXEC_BUCKET_MEASURE_MAX		SCHED_EXEC_BUCKET_B_MAX
+#define SCHED_EXEC_BUCKET_MEASURE_BASE_SLICE_NS	700000ULL
+
+struct sched_exec_bucket_measure_stats {
+	u64 minimum;
+	u64 p50;
+	u64 p95;
+	u64 p99;
+	u64 p999;
+	u64 maximum;
+};
+
+struct sched_exec_bucket_measure_arrays {
+	u64 *control;
+	u64 *treatment;
+	u64 *additional;
+};
+
+static void sched_exec_bucket_measure_kvfree(void *data)
+{
+	kvfree(data);
+}
+
+static u64 *sched_exec_bucket_measure_alloc_samples(struct kunit *test)
+{
+	u64 *samples;
+
+	samples = kvmalloc_array(SCHED_EXEC_BUCKET_MEASURE_PAIRS,
+				 sizeof(*samples), GFP_KERNEL);
+	if (!samples)
+		return NULL;
+	if (kunit_add_action_or_reset(test,
+				      sched_exec_bucket_measure_kvfree,
+				      samples))
+		return NULL;
+	return samples;
+}
+
+static int
+sched_exec_bucket_measure_arrays_init(struct kunit *test,
+				      struct sched_exec_bucket_measure_arrays *arrays)
+{
+	arrays->control = sched_exec_bucket_measure_alloc_samples(test);
+	arrays->treatment = sched_exec_bucket_measure_alloc_samples(test);
+	arrays->additional = sched_exec_bucket_measure_alloc_samples(test);
+	return arrays->control && arrays->treatment && arrays->additional ?
+		0 : -ENOMEM;
+}
+
+static int sched_exec_bucket_measure_u64_cmp(const void *left,
+					     const void *right)
+{
+	const u64 *a = left;
+	const u64 *b = right;
+
+	return *a < *b ? -1 : *a > *b;
+}
+
+static u64 sched_exec_bucket_measure_nearest_rank(const u64 *samples,
+						  unsigned int numerator,
+						  unsigned int denominator)
+{
+	unsigned int rank;
+
+	rank = DIV_ROUND_UP(SCHED_EXEC_BUCKET_MEASURE_PAIRS * numerator,
+			    denominator);
+	return samples[rank - 1];
+}
+
+static struct sched_exec_bucket_measure_stats
+sched_exec_bucket_measure_collect(u64 *samples)
+{
+	struct sched_exec_bucket_measure_stats stats;
+
+	sort(samples, SCHED_EXEC_BUCKET_MEASURE_PAIRS, sizeof(*samples),
+	     sched_exec_bucket_measure_u64_cmp, NULL);
+	stats.minimum = samples[0];
+	stats.p50 = sched_exec_bucket_measure_nearest_rank(samples, 50, 100);
+	stats.p95 = sched_exec_bucket_measure_nearest_rank(samples, 95, 100);
+	stats.p99 = sched_exec_bucket_measure_nearest_rank(samples, 99, 100);
+	stats.p999 = sched_exec_bucket_measure_nearest_rank(samples, 999, 1000);
+	stats.maximum = samples[SCHED_EXEC_BUCKET_MEASURE_PAIRS - 1];
+	return stats;
+}
+
+static void
+sched_exec_bucket_measure_additional(struct sched_exec_bucket_measure_arrays *arrays)
+{
+	unsigned int i;
+
+	for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_PAIRS; i++)
+		arrays->additional[i] =
+			arrays->treatment[i] > arrays->control[i] ?
+			arrays->treatment[i] - arrays->control[i] : 0;
+}
+
+static bool sched_exec_bucket_measure_entity_less(struct rb_node *node,
+						  const struct rb_node *parent)
+{
+	struct sched_entity *entity =
+		rb_entry(node, struct sched_entity, run_node);
+	const struct sched_entity *entry =
+		rb_entry(parent, struct sched_entity, run_node);
+
+	return (s64)(entity->vruntime - entry->vruntime) < 0;
+}
+
+static void
+sched_exec_bucket_measure_entity_add(struct rb_root_cached *root,
+				     struct sched_entity *entity)
+{
+	rb_add_cached(&entity->run_node, root,
+		      sched_exec_bucket_measure_entity_less);
+}
+
+static unsigned int
+sched_exec_bucket_measure_tree_count(const struct rb_root_cached *root)
+{
+	struct rb_node *node;
+	unsigned int count = 0;
+
+	for (node = rb_first_cached(root); node; node = rb_next(node))
+		count++;
+	return count;
+}
+
+struct sched_exec_bucket_measure_proj_fixture {
+	struct sched_exec_bucket_test_env *environment;
+	struct sched_exec_bucket_test_bucket *bucket;
+	struct sched_exec_bucket_test_rq *test_rq;
+	struct sched_exec_bucket_test_proj *target;
+	struct sched_exec_bucket_rq_projection *dummy;
+	struct sched_exec_bucket_rq_projection
+		*projection[SCHED_EXEC_BUCKET_MEASURE_MAX];
+	struct rq *real_rq;
+	unsigned int occupancy;
+	unsigned int inner_runnable;
+	unsigned int integrity_errors;
+	bool raced;
+	bool target_high;
+};
+
+static int
+sched_exec_bucket_measure_projection_setup(struct kunit *test,
+					   struct sched_exec_bucket_measure_proj_fixture *fixture)
+{
+	unsigned int i;
+	int ret;
+
+	ret = sched_exec_bucket_test_setup_one(test, &fixture->environment,
+					       &fixture->bucket,
+					       &fixture->test_rq,
+					       &fixture->target);
+	if (ret)
+		return ret;
+	fixture->dummy = kunit_kcalloc(test,
+				       SCHED_EXEC_BUCKET_MEASURE_MAX - 1,
+		sizeof(*fixture->dummy), GFP_KERNEL);
+	fixture->real_rq = kunit_kzalloc(test, sizeof(*fixture->real_rq),
+					 GFP_KERNEL);
+	if (!fixture->dummy || !fixture->real_rq)
+		return -ENOMEM;
+
+	raw_spin_lock_init(&fixture->real_rq->__lock);
+	fixture->projection[0] = &fixture->target->layout;
+	for (i = 1; i < ARRAY_SIZE(fixture->projection); i++)
+		fixture->projection[i] = &fixture->dummy[i - 1];
+	return 0;
+}
+
+static void
+sched_exec_bucket_measure_proj_cfg(struct sched_exec_bucket_measure_proj_fixture
+	*fixture,
+	unsigned int occupancy, unsigned int inner_runnable, bool raced)
+{
+	struct cfs_rq *outer = &fixture->test_rq->layout.outer_cfs_rq;
+	unsigned int i;
+
+	outer->tasks_timeline = RB_ROOT_CACHED;
+	outer->nr_queued = occupancy;
+	fixture->occupancy = occupancy;
+	fixture->inner_runnable = inner_runnable;
+	fixture->raced = raced;
+	fixture->target_high = false;
+	for (i = 0; i < ARRAY_SIZE(fixture->projection); i++) {
+		struct sched_exec_bucket_rq_projection *projection =
+			fixture->projection[i];
+
+		memset(&projection->inner_cfs_rq, 0,
+		       sizeof(projection->inner_cfs_rq));
+		memset(&projection->outer_entity, 0,
+		       sizeof(projection->outer_entity));
+		RB_CLEAR_NODE(&projection->outer_entity.run_node);
+		if (i >= occupancy)
+			continue;
+		projection->outer_entity.vruntime = i ? i * 8 : 1;
+		if (!i)
+			projection->inner_cfs_rq.nr_queued = inner_runnable;
+		sched_exec_bucket_measure_entity_add(&outer->tasks_timeline,
+						     &projection->outer_entity);
+	}
+}
+
+static void
+sched_exec_bucket_measure_projection_reset(struct sched_exec_bucket_measure_proj_fixture
+	*fixture)
+{
+	fixture->bucket->layout.generation = 100;
+	fixture->bucket->layout.state = SCHED_EXEC_BUCKET_STALE;
+	fixture->test_rq->layout.accepting = 1;
+	fixture->target->layout.desired_generation = 100;
+	fixture->target->layout.observed_generation = 99;
+	fixture->target->layout.state = SCHED_EXEC_BUCKET_STALE;
+	fixture->target->requeue_required = false;
+}
+
+static u64
+sched_exec_bucket_measure_projection_sample(struct sched_exec_bucket_measure_proj_fixture
+	*fixture,
+	bool treatment)
+{
+	struct rb_root_cached *root =
+		&fixture->test_rq->layout.outer_cfs_rq.tasks_timeline;
+	struct sched_entity *entity = &fixture->target->layout.outer_entity;
+	unsigned long flags;
+	u64 start, end;
+	u64 target_generation = fixture->bucket->layout.generation;
+
+	local_irq_save(flags);
+	start = local_clock();
+	raw_spin_rq_lock(fixture->real_rq);
+	raw_spin_lock(&fixture->bucket->layout.membership_lock);
+	if (fixture->raced) {
+		fixture->bucket->layout.generation++;
+		fixture->target->layout.desired_generation =
+			fixture->bucket->layout.generation;
+	}
+	if (treatment) {
+		rb_erase_cached(&entity->run_node, root);
+		RB_CLEAR_NODE(&entity->run_node);
+		fixture->target_high = !fixture->target_high;
+		entity->vruntime = fixture->target_high ?
+			fixture->occupancy * 8 + 1 : 1;
+		sched_exec_bucket_measure_entity_add(root, entity);
+		sched_exec_bucket_test_update_one_locked(fixture->target,
+							 target_generation);
+		if (fixture->raced)
+			fixture->target->requeue_required = true;
+	} else {
+		barrier();
+	}
+	raw_spin_unlock(&fixture->bucket->layout.membership_lock);
+	raw_spin_rq_unlock(fixture->real_rq);
+	end = local_clock();
+	local_irq_restore(flags);
+
+	if (unlikely(end < start)) {
+		fixture->integrity_errors++;
+		return 0;
+	}
+	return end - start;
+}
+
+static void
+sched_exec_bucket_measure_proj_pair(struct sched_exec_bucket_measure_proj_fixture
+	*fixture,
+	unsigned int index, struct sched_exec_bucket_measure_arrays *arrays,
+	bool record)
+{
+	u64 control, treatment;
+
+	if (index & 1) {
+		sched_exec_bucket_measure_projection_reset(fixture);
+		treatment = sched_exec_bucket_measure_projection_sample(fixture,
+									true);
+		sched_exec_bucket_measure_projection_reset(fixture);
+		control = sched_exec_bucket_measure_projection_sample(fixture,
+								      false);
+	} else {
+		sched_exec_bucket_measure_projection_reset(fixture);
+		control = sched_exec_bucket_measure_projection_sample(fixture,
+								      false);
+		sched_exec_bucket_measure_projection_reset(fixture);
+		treatment = sched_exec_bucket_measure_projection_sample(fixture,
+									true);
+	}
+	if (record) {
+		arrays->control[index] = control;
+		arrays->treatment[index] = treatment;
+	}
+}
+
+static bool
+sched_exec_bucket_measure_projection_rejected(const struct sched_exec_bucket_measure_stats
+	*additional)
+{
+	return additional->p99 > 5000 || additional->p999 > 25000 ||
+		additional->maximum > 50000 ||
+		additional->maximum >= SCHED_EXEC_BUCKET_MEASURE_BASE_SLICE_NS;
+}
+
+static void sched_exec_bucket_measure_projection_case(struct kunit *test)
+{
+	static const unsigned int occupancies[] = { 1, 8, 32, 64 };
+	static const unsigned int inner_counts[] = { 0, 1, 64, 4096 };
+	struct sched_exec_bucket_measure_proj_fixture fixture = {};
+	struct sched_exec_bucket_measure_arrays arrays = {};
+	unsigned int rejected_cells = 0;
+	unsigned int row_count = 0;
+	unsigned int o, n, race, i;
+	int ret;
+
+	ret = sched_exec_bucket_measure_projection_setup(test, &fixture);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_bucket_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (o = 0; o < ARRAY_SIZE(occupancies); o++) {
+		for (n = 0; n < ARRAY_SIZE(inner_counts); n++) {
+			for (race = 0; race < 2; race++) {
+				struct rb_root_cached *root;
+				struct sched_exec_bucket_measure_stats control;
+				struct sched_exec_bucket_measure_stats treatment;
+				struct sched_exec_bucket_measure_stats additional;
+				bool rejected;
+
+				sched_exec_bucket_measure_proj_cfg(&fixture,
+								   occupancies[o], inner_counts[n],
+					race);
+				root = &fixture.test_rq->layout.outer_cfs_rq.tasks_timeline;
+				KUNIT_ASSERT_EQ(test,
+						sched_exec_bucket_measure_tree_count(root),
+					occupancies[o]);
+				for (i = 0;
+				     i < SCHED_EXEC_BUCKET_MEASURE_WARMUP_PAIRS; i++)
+					sched_exec_bucket_measure_proj_pair(&fixture,
+									    i, &arrays, false);
+				for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_PAIRS; i++) {
+					sched_exec_bucket_measure_proj_pair(&fixture,
+									    i, &arrays, true);
+					if (!(i & 255))
+						cond_resched();
+				}
+				sched_exec_bucket_measure_additional(&arrays);
+				control = sched_exec_bucket_measure_collect(arrays.control);
+				treatment =
+					sched_exec_bucket_measure_collect(arrays.treatment);
+				additional =
+					sched_exec_bucket_measure_collect(arrays.additional);
+				rejected =
+					sched_exec_bucket_measure_projection_rejected(&additional);
+				rejected_cells += rejected;
+				row_count++;
+				kunit_info(test,
+					   "E4_RESULT family=one_projection occupancy=%u inner=%u generation=%s samples=%u control_min=%llu control_p50=%llu control_p95=%llu control_p99=%llu control_p999=%llu control_max=%llu treatment_min=%llu treatment_p50=%llu treatment_p95=%llu treatment_p99=%llu treatment_p999=%llu treatment_max=%llu additional_min=%llu additional_p50=%llu additional_p95=%llu additional_p99=%llu additional_p999=%llu additional_max=%llu gate=%s",
+					   occupancies[o], inner_counts[n],
+					   race ? "raced" : "stable",
+					   SCHED_EXEC_BUCKET_MEASURE_PAIRS,
+					   (unsigned long long)control.minimum,
+					   (unsigned long long)control.p50,
+					   (unsigned long long)control.p95,
+					   (unsigned long long)control.p99,
+					   (unsigned long long)control.p999,
+					   (unsigned long long)control.maximum,
+					   (unsigned long long)treatment.minimum,
+					   (unsigned long long)treatment.p50,
+					   (unsigned long long)treatment.p95,
+					   (unsigned long long)treatment.p99,
+					   (unsigned long long)treatment.p999,
+					   (unsigned long long)treatment.maximum,
+					   (unsigned long long)additional.minimum,
+					   (unsigned long long)additional.p50,
+					   (unsigned long long)additional.p95,
+					   (unsigned long long)additional.p99,
+					   (unsigned long long)additional.p999,
+					   (unsigned long long)additional.maximum,
+					   rejected ? "reject" : "pass");
+			}
+		}
+	}
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	KUNIT_EXPECT_EQ(test, row_count, 32U);
+	kunit_info(test,
+		   "E4_SUMMARY family=one_projection rows=%u rejected_cells=%u harness_errors=%u",
+		   row_count, rejected_cells, fixture.integrity_errors);
+}
+
+struct sched_exec_bucket_measure_hotplug_fixture {
+	struct sched_exec_bucket_test_env *environment;
+	struct sched_exec_bucket_test_rq *test_rq;
+	struct sched_exec_bucket_test_bucket
+		*bucket[SCHED_EXEC_BUCKET_MEASURE_MAX];
+	struct sched_exec_bucket_test_proj
+		*projection[SCHED_EXEC_BUCKET_MEASURE_MAX];
+	struct rq *real_rq;
+	unsigned int integrity_errors;
+};
+
+static int
+sched_exec_bucket_measure_hotplug_setup(struct kunit *test,
+					struct sched_exec_bucket_measure_hotplug_fixture *fixture)
+{
+	unsigned int i;
+	int ret;
+
+	fixture->environment =
+		sched_exec_bucket_test_env_create_default(test, &ret);
+	if (!fixture->environment || ret)
+		return ret ?: -ENOMEM;
+	ret = sched_exec_bucket_test_rq_online(fixture->environment, 0);
+	if (ret)
+		return ret;
+	fixture->test_rq = fixture->environment->rq[0];
+	fixture->real_rq = kunit_kzalloc(test, sizeof(*fixture->real_rq),
+					 GFP_KERNEL);
+	if (!fixture->real_rq)
+		return -ENOMEM;
+	raw_spin_lock_init(&fixture->real_rq->__lock);
+
+	for (i = 0; i < ARRAY_SIZE(fixture->bucket); i++) {
+		ret = sched_exec_bucket_test_bucket_create(fixture->environment,
+							   i + 1,
+						   &fixture->bucket[i]);
+		if (ret)
+			return ret;
+		ret = sched_exec_bucket_test_prepare(fixture->environment,
+						     fixture->bucket[i], fixture->test_rq,
+			&fixture->projection[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void
+sched_exec_bucket_measure_hotplug_prepare(struct sched_exec_bucket_measure_hotplug_fixture *fixture,
+					  unsigned int occupancy)
+{
+	unsigned int i;
+
+	fixture->test_rq->layout.accepting = 1;
+	fixture->test_rq->layout.active_projections = occupancy;
+	for (i = 0; i < ARRAY_SIZE(fixture->bucket); i++) {
+		struct sched_exec_bucket_test_bucket *bucket = fixture->bucket[i];
+		struct sched_exec_bucket_test_proj *projection =
+			fixture->projection[i];
+		bool active = i < occupancy;
+
+		bucket->layout.state = active ? SCHED_EXEC_BUCKET_STALE :
+			SCHED_EXEC_BUCKET_FRESH;
+		refcount_set(&bucket->layout.refs, active ? 2 : 1);
+		if (active)
+			cpumask_set_cpu(0, bucket->layout.active_rqs);
+		else
+			cpumask_clear_cpu(0, bucket->layout.active_rqs);
+		memset(projection->contribution, 0,
+		       sizeof(projection->contribution));
+		projection->contribution[SCHED_EXEC_BUCKET_TEST_QUEUED] =
+			active;
+		projection->layout.contributions = active;
+		projection->task_refs = active;
+		projection->contribution_refs = active;
+		projection->layout.state = active ? SCHED_EXEC_BUCKET_STALE :
+			SCHED_EXEC_BUCKET_FRESH;
+		projection->layout.work_owned = 0;
+		projection->pending = false;
+		projection->running = false;
+		projection->requeue_required = false;
+		refcount_set(&projection->layout.refs, active ? 3 : 1);
+	}
+}
+
+static u64
+sched_exec_bucket_measure_hotplug_sample(struct sched_exec_bucket_measure_hotplug_fixture *fixture,
+					 unsigned int occupancy, bool treatment)
+{
+	unsigned long flags;
+	u64 start, end;
+	unsigned int i;
+
+	local_irq_save(flags);
+	start = local_clock();
+	raw_spin_rq_lock(fixture->real_rq);
+	fixture->test_rq->layout.accepting = 0;
+	for (i = 0; i < occupancy; i++) {
+		raw_spin_lock(&fixture->bucket[i]->layout.membership_lock);
+		if (treatment) {
+			sched_exec_bucket_test_settle_one_locked(fixture->projection[i]);
+			fixture->projection[i]->layout.state =
+				SCHED_EXEC_BUCKET_BLOCKED;
+		} else {
+			barrier();
+		}
+		raw_spin_unlock(&fixture->bucket[i]->layout.membership_lock);
+	}
+	raw_spin_rq_unlock(fixture->real_rq);
+	end = local_clock();
+	local_irq_restore(flags);
+
+	if (unlikely(end < start)) {
+		fixture->integrity_errors++;
+		return 0;
+	}
+	return end - start;
+}
+
+static void
+sched_exec_bucket_measure_hotplug_pair(struct sched_exec_bucket_measure_hotplug_fixture *fixture,
+				       unsigned int occupancy, unsigned int index,
+	struct sched_exec_bucket_measure_arrays *arrays, bool record)
+{
+	u64 control, treatment;
+
+	if (index & 1) {
+		sched_exec_bucket_measure_hotplug_prepare(fixture, occupancy);
+		treatment = sched_exec_bucket_measure_hotplug_sample(fixture,
+								     occupancy, true);
+		sched_exec_bucket_measure_hotplug_prepare(fixture, occupancy);
+		control = sched_exec_bucket_measure_hotplug_sample(fixture,
+								   occupancy, false);
+	} else {
+		sched_exec_bucket_measure_hotplug_prepare(fixture, occupancy);
+		control = sched_exec_bucket_measure_hotplug_sample(fixture,
+								   occupancy, false);
+		sched_exec_bucket_measure_hotplug_prepare(fixture, occupancy);
+		treatment = sched_exec_bucket_measure_hotplug_sample(fixture,
+								     occupancy, true);
+	}
+	if (record) {
+		arrays->control[index] = control;
+		arrays->treatment[index] = treatment;
+	}
+}
+
+static bool
+sched_exec_bucket_measure_hotplug_rejected(const struct sched_exec_bucket_measure_stats *additional)
+{
+	return additional->p99 > 25000 || additional->maximum > 50000 ||
+		additional->maximum >= SCHED_EXEC_BUCKET_MEASURE_BASE_SLICE_NS;
+}
+
+static void sched_exec_bucket_measure_hotplug_case(struct kunit *test)
+{
+	static const unsigned int occupancies[] = { 0, 1, 8, 32, 64 };
+	struct sched_exec_bucket_measure_hotplug_fixture fixture = {};
+	struct sched_exec_bucket_measure_arrays arrays = {};
+	unsigned int rejected_cells = 0;
+	unsigned int row_count = 0;
+	unsigned int o, i;
+	int ret;
+
+	ret = sched_exec_bucket_measure_hotplug_setup(test, &fixture);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_bucket_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (o = 0; o < ARRAY_SIZE(occupancies); o++) {
+		struct sched_exec_bucket_measure_stats control;
+		struct sched_exec_bucket_measure_stats treatment;
+		struct sched_exec_bucket_measure_stats additional;
+		bool rejected;
+
+		for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_WARMUP_PAIRS; i++)
+			sched_exec_bucket_measure_hotplug_pair(&fixture,
+							       occupancies[o], i, &arrays, false);
+		for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_PAIRS; i++) {
+			sched_exec_bucket_measure_hotplug_pair(&fixture,
+							       occupancies[o], i, &arrays, true);
+			if (!(i & 255))
+				cond_resched();
+		}
+		sched_exec_bucket_measure_additional(&arrays);
+		control = sched_exec_bucket_measure_collect(arrays.control);
+		treatment = sched_exec_bucket_measure_collect(arrays.treatment);
+		additional = sched_exec_bucket_measure_collect(arrays.additional);
+		rejected = sched_exec_bucket_measure_hotplug_rejected(&additional);
+		rejected_cells += rejected;
+		row_count++;
+		kunit_info(test,
+			   "E4_RESULT family=hotplug occupancy=%u samples=%u control_min=%llu control_p50=%llu control_p95=%llu control_p99=%llu control_p999=%llu control_max=%llu treatment_min=%llu treatment_p50=%llu treatment_p95=%llu treatment_p99=%llu treatment_p999=%llu treatment_max=%llu additional_min=%llu additional_p50=%llu additional_p95=%llu additional_p99=%llu additional_p999=%llu additional_max=%llu gate=%s",
+			   occupancies[o], SCHED_EXEC_BUCKET_MEASURE_PAIRS,
+			   (unsigned long long)control.minimum,
+			   (unsigned long long)control.p50,
+			   (unsigned long long)control.p95,
+			   (unsigned long long)control.p99,
+			   (unsigned long long)control.p999,
+			   (unsigned long long)control.maximum,
+			   (unsigned long long)treatment.minimum,
+			   (unsigned long long)treatment.p50,
+			   (unsigned long long)treatment.p95,
+			   (unsigned long long)treatment.p99,
+			   (unsigned long long)treatment.p999,
+			   (unsigned long long)treatment.maximum,
+			   (unsigned long long)additional.minimum,
+			   (unsigned long long)additional.p50,
+			   (unsigned long long)additional.p95,
+			   (unsigned long long)additional.p99,
+			   (unsigned long long)additional.p999,
+			   (unsigned long long)additional.maximum,
+			   rejected ? "reject" : "pass");
+	}
+	sched_exec_bucket_measure_hotplug_prepare(&fixture, 0);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	KUNIT_EXPECT_EQ(test, row_count, 5U);
+	kunit_info(test,
+		   "E4_SUMMARY family=hotplug rows=%u rejected_cells=%u harness_errors=%u",
+		   row_count, rejected_cells, fixture.integrity_errors);
+}
+
+struct sched_exec_bucket_measure_fanout_fixture;
+
+struct sched_exec_bucket_measure_fanout_projection {
+	struct sched_exec_bucket_test_proj test;
+	struct sched_exec_bucket_test_rq test_rq;
+	struct rq *real_rq;
+	struct sched_exec_bucket_measure_fanout_fixture *fixture;
+	u64 target_generation;
+	bool treatment;
+};
+
+struct sched_exec_bucket_measure_fanout_fixture {
+	struct sched_exec_bucket_test_bucket bucket;
+	struct sched_exec_bucket_measure_fanout_projection
+		*projection[SCHED_EXEC_BUCKET_MEASURE_MAX];
+	struct workqueue_struct *workqueue;
+	struct completion complete;
+	atomic_t remaining;
+	unsigned int integrity_errors;
+};
+
+static void sched_exec_bucket_measure_fanout_worker(struct work_struct *work)
+{
+	struct sched_exec_bucket_test_proj *test_projection =
+		container_of(work, struct sched_exec_bucket_test_proj,
+			     layout.work);
+	struct sched_exec_bucket_measure_fanout_projection *projection =
+		container_of(test_projection,
+			     struct sched_exec_bucket_measure_fanout_projection,
+			     test);
+	struct sched_exec_bucket_measure_fanout_fixture *fixture =
+		projection->fixture;
+	unsigned long flags;
+
+	if (projection->treatment) {
+		raw_spin_rq_lock_irqsave(projection->real_rq, flags);
+		raw_spin_lock(&fixture->bucket.layout.membership_lock);
+		sched_exec_bucket_test_update_one_locked(&projection->test,
+							 projection->target_generation);
+		projection->test.layout.work_owned = 0;
+		refcount_dec(&projection->test.layout.refs);
+		raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+		raw_spin_rq_unlock_irqrestore(projection->real_rq, flags);
+	} else {
+		raw_spin_lock(&fixture->bucket.layout.membership_lock);
+		barrier();
+		projection->test.layout.work_owned = 0;
+		refcount_dec(&projection->test.layout.refs);
+		raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+	}
+
+	if (atomic_dec_and_test(&fixture->remaining)) {
+		raw_spin_lock(&fixture->bucket.layout.membership_lock);
+		fixture->bucket.layout.state = SCHED_EXEC_BUCKET_FRESH;
+		raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+		complete(&fixture->complete);
+	}
+}
+
+static void sched_exec_bucket_measure_fanout_cleanup(void *data)
+{
+	struct sched_exec_bucket_measure_fanout_fixture *fixture = data;
+
+	if (fixture->workqueue) {
+		flush_workqueue(fixture->workqueue);
+		destroy_workqueue(fixture->workqueue);
+		fixture->workqueue = NULL;
+	}
+	free_cpumask_var(fixture->bucket.layout.active_rqs);
+	xa_destroy(&fixture->bucket.layout.projections);
+}
+
+static struct sched_exec_bucket_measure_fanout_fixture *
+sched_exec_bucket_measure_fanout_setup(struct kunit *test)
+{
+	struct sched_exec_bucket_measure_fanout_fixture *fixture;
+	unsigned int i;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	if (!fixture)
+		return NULL;
+	raw_spin_lock_init(&fixture->bucket.layout.membership_lock);
+	refcount_set(&fixture->bucket.layout.refs, 1);
+	fixture->bucket.layout.state = SCHED_EXEC_BUCKET_STALE;
+	fixture->bucket.layout.generation = 1;
+	xa_init(&fixture->bucket.layout.projections);
+	if (!zalloc_cpumask_var(&fixture->bucket.layout.active_rqs,
+				GFP_KERNEL)) {
+		xa_destroy(&fixture->bucket.layout.projections);
+		return NULL;
+	}
+	fixture->workqueue = alloc_workqueue("sched_exec_bucket_measure_wq",
+					     WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+	if (!fixture->workqueue) {
+		free_cpumask_var(fixture->bucket.layout.active_rqs);
+		xa_destroy(&fixture->bucket.layout.projections);
+		return NULL;
+	}
+	if (kunit_add_action_or_reset(test,
+				      sched_exec_bucket_measure_fanout_cleanup,
+				      fixture))
+		return NULL;
+	init_completion(&fixture->complete);
+
+	for (i = 0; i < ARRAY_SIZE(fixture->projection); i++) {
+		struct sched_exec_bucket_measure_fanout_projection *projection;
+
+		projection = kunit_kzalloc(test, sizeof(*projection), GFP_KERNEL);
+		if (!projection)
+			return NULL;
+		projection->real_rq = kunit_kzalloc(test,
+						    sizeof(*projection->real_rq), GFP_KERNEL);
+		if (!projection->real_rq)
+			return NULL;
+		raw_spin_lock_init(&projection->real_rq->__lock);
+		raw_spin_lock_init(&projection->test_rq.lock);
+		projection->test_rq.id = i;
+		projection->test_rq.layout.initialized = 1;
+		projection->test_rq.layout.accepting = 1;
+		projection->test.bucket = &fixture->bucket;
+		projection->test.rq = &projection->test_rq;
+		projection->test.layout.bucket = &fixture->bucket.layout;
+		projection->test.layout.cpu = i;
+		projection->test.layout.state = SCHED_EXEC_BUCKET_STALE;
+		refcount_set(&projection->test.layout.refs, 1);
+		projection->fixture = fixture;
+		INIT_WORK(&projection->test.layout.work,
+			  sched_exec_bucket_measure_fanout_worker);
+		fixture->projection[i] = projection;
+	}
+	return fixture;
+}
+
+static void
+sched_exec_bucket_measure_fanout_prepare(struct sched_exec_bucket_measure_fanout_fixture *fixture,
+					 unsigned int active_rqs, bool treatment)
+{
+	unsigned int i;
+
+	raw_spin_lock(&fixture->bucket.layout.membership_lock);
+	fixture->bucket.layout.state = SCHED_EXEC_BUCKET_STALE;
+	cpumask_clear(fixture->bucket.layout.active_rqs);
+	for (i = 0; i < ARRAY_SIZE(fixture->projection); i++) {
+		struct sched_exec_bucket_measure_fanout_projection *projection =
+			fixture->projection[i];
+
+		projection->treatment = treatment;
+		projection->test.layout.work_owned = 0;
+		projection->test.layout.state = SCHED_EXEC_BUCKET_STALE;
+		projection->test.layout.observed_generation =
+			fixture->bucket.layout.generation;
+		projection->test.layout.desired_generation =
+			fixture->bucket.layout.generation;
+		refcount_set(&projection->test.layout.refs, 1);
+		if (i < active_rqs)
+			cpumask_set_cpu(i, fixture->bucket.layout.active_rqs);
+	}
+	raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+}
+
+static u64
+sched_exec_bucket_measure_fanout_sample(struct sched_exec_bucket_measure_fanout_fixture *fixture,
+					unsigned int active_rqs, bool treatment)
+{
+	cpumask_t snapshot;
+	u64 start, end;
+	unsigned int cpu;
+	long waited;
+
+	reinit_completion(&fixture->complete);
+	atomic_set(&fixture->remaining, active_rqs);
+	start = local_clock();
+	raw_spin_lock(&fixture->bucket.layout.membership_lock);
+	fixture->bucket.layout.generation++;
+	fixture->bucket.layout.state = SCHED_EXEC_BUCKET_STALE;
+	cpumask_copy(&snapshot, fixture->bucket.layout.active_rqs);
+	for_each_cpu(cpu, &snapshot) {
+		struct sched_exec_bucket_measure_fanout_projection *projection =
+			fixture->projection[cpu];
+
+		projection->target_generation = fixture->bucket.layout.generation;
+		projection->test.layout.desired_generation =
+			fixture->bucket.layout.generation;
+		projection->test.layout.work_owned = 1;
+		refcount_inc(&projection->test.layout.refs);
+	}
+	raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+
+	for_each_cpu(cpu, &snapshot) {
+		struct sched_exec_bucket_measure_fanout_projection *projection =
+			fixture->projection[cpu];
+
+		projection->treatment = treatment;
+		if (!queue_work(fixture->workqueue,
+				&projection->test.layout.work)) {
+			fixture->integrity_errors++;
+			raw_spin_lock(&fixture->bucket.layout.membership_lock);
+			projection->test.layout.work_owned = 0;
+			refcount_dec(&projection->test.layout.refs);
+			raw_spin_unlock(&fixture->bucket.layout.membership_lock);
+			if (atomic_dec_and_test(&fixture->remaining))
+				complete(&fixture->complete);
+		}
+	}
+	waited = wait_for_completion_timeout(&fixture->complete,
+					     SCHED_EXEC_BUCKET_TEST_TIMEOUT);
+	end = local_clock();
+	if (!waited)
+		fixture->integrity_errors++;
+	flush_workqueue(fixture->workqueue);
+	if (unlikely(end < start)) {
+		fixture->integrity_errors++;
+		return 0;
+	}
+	return end - start;
+}
+
+static void
+sched_exec_bucket_measure_fanout_pair(struct sched_exec_bucket_measure_fanout_fixture *fixture,
+				      unsigned int active_rqs, unsigned int index,
+	struct sched_exec_bucket_measure_arrays *arrays, bool record)
+{
+	u64 control, treatment;
+
+	if (index & 1) {
+		sched_exec_bucket_measure_fanout_prepare(fixture, active_rqs, true);
+		treatment = sched_exec_bucket_measure_fanout_sample(fixture,
+								    active_rqs, true);
+		sched_exec_bucket_measure_fanout_prepare(fixture, active_rqs,
+							 false);
+		control = sched_exec_bucket_measure_fanout_sample(fixture,
+								  active_rqs, false);
+	} else {
+		sched_exec_bucket_measure_fanout_prepare(fixture, active_rqs,
+							 false);
+		control = sched_exec_bucket_measure_fanout_sample(fixture,
+								  active_rqs, false);
+		sched_exec_bucket_measure_fanout_prepare(fixture, active_rqs, true);
+		treatment = sched_exec_bucket_measure_fanout_sample(fixture,
+								    active_rqs, true);
+	}
+	if (record) {
+		arrays->control[index] = control;
+		arrays->treatment[index] = treatment;
+	}
+}
+
+static bool
+sched_exec_bucket_measure_fanout_rejected(const struct sched_exec_bucket_measure_stats *treatment)
+{
+	return treatment->p99 > 10000000 ||
+		treatment->maximum > 100000000;
+}
+
+static void sched_exec_bucket_measure_fanout_case(struct kunit *test)
+{
+	static const unsigned int active_rqs[] = { 1, 2, 8, 32, 64 };
+	struct sched_exec_bucket_measure_fanout_fixture *fixture;
+	struct sched_exec_bucket_measure_arrays arrays = {};
+	unsigned int rejected_cells = 0;
+	unsigned int row_count = 0;
+	unsigned int a, i;
+	int ret;
+
+	KUNIT_ASSERT_GE(test, (unsigned int)nr_cpu_ids,
+			SCHED_EXEC_BUCKET_MEASURE_MAX);
+	fixture = sched_exec_bucket_measure_fanout_setup(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	ret = sched_exec_bucket_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (a = 0; a < ARRAY_SIZE(active_rqs); a++) {
+		struct sched_exec_bucket_measure_stats control;
+		struct sched_exec_bucket_measure_stats treatment;
+		struct sched_exec_bucket_measure_stats additional;
+		bool rejected;
+
+		for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_WARMUP_PAIRS; i++)
+			sched_exec_bucket_measure_fanout_pair(fixture,
+							      active_rqs[a], i, &arrays, false);
+		for (i = 0; i < SCHED_EXEC_BUCKET_MEASURE_PAIRS; i++) {
+			sched_exec_bucket_measure_fanout_pair(fixture,
+							      active_rqs[a], i, &arrays, true);
+			if (!(i & 255))
+				cond_resched();
+		}
+		sched_exec_bucket_measure_additional(&arrays);
+		control = sched_exec_bucket_measure_collect(arrays.control);
+		treatment = sched_exec_bucket_measure_collect(arrays.treatment);
+		additional = sched_exec_bucket_measure_collect(arrays.additional);
+		rejected = sched_exec_bucket_measure_fanout_rejected(&treatment);
+		rejected_cells += rejected;
+		row_count++;
+		kunit_info(test,
+			   "E4_RESULT family=fanout active_rqs=%u samples=%u control_min=%llu control_p50=%llu control_p95=%llu control_p99=%llu control_p999=%llu control_max=%llu treatment_min=%llu treatment_p50=%llu treatment_p95=%llu treatment_p99=%llu treatment_p999=%llu treatment_max=%llu additional_min=%llu additional_p50=%llu additional_p95=%llu additional_p99=%llu additional_p999=%llu additional_max=%llu gate=%s",
+			   active_rqs[a], SCHED_EXEC_BUCKET_MEASURE_PAIRS,
+			   (unsigned long long)control.minimum,
+			   (unsigned long long)control.p50,
+			   (unsigned long long)control.p95,
+			   (unsigned long long)control.p99,
+			   (unsigned long long)control.p999,
+			   (unsigned long long)control.maximum,
+			   (unsigned long long)treatment.minimum,
+			   (unsigned long long)treatment.p50,
+			   (unsigned long long)treatment.p95,
+			   (unsigned long long)treatment.p99,
+			   (unsigned long long)treatment.p999,
+			   (unsigned long long)treatment.maximum,
+			   (unsigned long long)additional.minimum,
+			   (unsigned long long)additional.p50,
+			   (unsigned long long)additional.p95,
+			   (unsigned long long)additional.p99,
+			   (unsigned long long)additional.p999,
+			   (unsigned long long)additional.maximum,
+			   rejected ? "reject" : "pass");
+	}
+	KUNIT_EXPECT_EQ(test, fixture->integrity_errors, 0U);
+	KUNIT_EXPECT_EQ(test, row_count, 5U);
+	kunit_info(test,
+		   "E4_SUMMARY family=fanout rows=%u rejected_cells=%u harness_errors=%u",
+		   row_count, rejected_cells, fixture->integrity_errors);
+}
+
+static struct kunit_case sched_exec_bucket_measure_test_cases[] = {
+	KUNIT_CASE(sched_exec_bucket_measure_projection_case),
+	KUNIT_CASE(sched_exec_bucket_measure_hotplug_case),
+	KUNIT_CASE(sched_exec_bucket_measure_fanout_case),
+	{}
+};
+
+static struct kunit_suite sched_exec_bucket_measure_test_suite = {
+	.name = "sched_exec_lease_bucket_measure",
+	.test_cases = sched_exec_bucket_measure_test_cases,
+};
+
+kunit_test_suites(&sched_exec_bucket_measure_test_suite);
+
+#endif /* CONFIG_SCHED_EXEC_LEASE_BUCKET_MEASURE_KUNIT_TEST */
 
 #endif /* CONFIG_SCHED_EXEC_LEASE_BUCKET_KUNIT_TEST */
 
