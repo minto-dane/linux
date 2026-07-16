@@ -932,6 +932,20 @@ config SCHED_EXEC_LEASE_BUCKET_LAYOUT_PROBE
 	  domains, provide a security boundary, provide hypervisor-grade
 	  isolation, or approve the measured layouts for production use.
 
+config SCHED_EXEC_LEASE_BUCKET_KUNIT_TEST
+	bool "KUnit test for scheduler execution bucket concurrency"
+	depends on SCHED_EXEC_LEASE_BUCKET_LAYOUT_PROBE && KUNIT=y
+	default n
+	help
+	  Build a scheduler-internal KUnit prototype for the disposable P5A-R3
+	  bucket publication, work ownership, migration, CPU hotplug, and
+	  retirement protocols. The suite lives in exec_lease.c so it can use
+	  the private bucket layouts without exporting them.
+
+	  This option does not connect a bucket to a runqueue or task, add a
+	  scheduler hook, enforce execution leases, define an ABI, provide a
+	  security boundary, or approve the prototype for production use.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
