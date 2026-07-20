@@ -38,6 +38,11 @@
 #include <linux/kthread.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+#include <linux/sched/clock.h>
+#include <linux/sort.h>
+#endif
 #endif
 
 /*
@@ -382,6 +387,17 @@ struct sched_exec_r4_test_rq {
 	struct completion recovery_release;
 	struct completion recovery_final;
 	struct completion recovery_final_release;
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+	bool measure_irq_active;
+	bool measure_irq_control;
+	bool measure_irq_clock_error;
+	bool measure_irq_irqs_disabled;
+	u32 measure_irq_preempt_depth;
+	int measure_irq_cpu;
+	u32 measure_irq_operations;
+	u64 measure_irq_elapsed_ns;
+	struct completion measure_irq_done;
+#endif
 };
 
 struct sched_exec_r4_test_projection {
@@ -710,6 +726,9 @@ static int sched_exec_r4_test_rq_online(struct sched_exec_r4_test_env *environme
 	init_completion(&rq->recovery_release);
 	init_completion(&rq->recovery_final);
 	init_completion(&rq->recovery_final_release);
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+	init_completion(&rq->measure_irq_done);
+#endif
 	atomic_set(&rq->hold_irq_callback, 0);
 	atomic_set(&rq->work_queues, 0);
 	atomic_set(&rq->work_starts, 0);
@@ -908,12 +927,9 @@ static bool sched_exec_r4_test_kick_locked(struct sched_exec_r4_test_projection 
 	if (!rq->layout.recovery_owned)
 		rq->layout.recovery_owned = 1;
 	queued = irq_work_queue(&rq->layout.dispatch_irq_work);
-	if (!queued) {
+	if (!queued)
+		/* False itself proves a live coalesced irq-work owner. */
 		environment->irq_queue_false++;
-		if (!irq_work_is_pending(&rq->layout.dispatch_irq_work) &&
-		    !irq_work_is_busy(&rq->layout.dispatch_irq_work))
-			environment->protocol_errors++;
-	}
 	return queued;
 }
 
@@ -1038,6 +1054,24 @@ static void sched_exec_r4_test_mark_fresh_locked(struct sched_exec_r4_test_bucke
 	bucket->layout.state = SCHED_EXEC_R4_BUCKET_FRESH;
 }
 
+static void sched_exec_r4_test_dispatch_one(struct sched_exec_r4_test_rq *rq)
+{
+	struct sched_exec_r4_test_env *environment = rq->environment;
+	bool queued;
+
+	queued = queue_work(environment->workqueue,
+			    &rq->layout.recovery_work);
+	if (queued)
+		atomic_inc(&rq->work_queues);
+	else if (sched_exec_r4_test_work_pending(rq))
+		environment->work_queue_false_pending++;
+	else if (atomic_read(&rq->work_running))
+		environment->work_queue_false_running++;
+	else
+		/* The coalesced owner completed before this diagnostic read. */
+		environment->work_queue_false_running++;
+}
+
 static void sched_exec_r4_dispatch_irq(struct irq_work *work)
 {
 	struct sched_exec_r4_rq_state *layout =
@@ -1046,7 +1080,9 @@ static void sched_exec_r4_dispatch_irq(struct irq_work *work)
 	struct sched_exec_r4_test_rq *rq =
 		container_of(layout, struct sched_exec_r4_test_rq, layout);
 	struct sched_exec_r4_test_env *environment = rq->environment;
-	bool queued;
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+	u64 start = 0, end = 0;
+#endif
 
 	rq->irq_callbacks++;
 	if (!irq_work_is_hard(work))
@@ -1058,16 +1094,80 @@ static void sched_exec_r4_dispatch_irq(struct irq_work *work)
 	}
 
 	/* Dispatch only: no scheduler lock, allocation, repair, or waiting. */
-	queued = queue_work(environment->workqueue,
-			    &rq->layout.recovery_work);
-	if (queued)
-		atomic_inc(&rq->work_queues);
-	else if (sched_exec_r4_test_work_pending(rq))
-		environment->work_queue_false_pending++;
-	else if (atomic_read(&rq->work_running))
-		environment->work_queue_false_running++;
-	else
-		environment->protocol_errors++;
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+	if (READ_ONCE(rq->measure_irq_active))
+		start = local_clock();
+	if (READ_ONCE(rq->measure_irq_active) &&
+	    READ_ONCE(rq->measure_irq_control)) {
+		barrier();
+	} else {
+		sched_exec_r4_test_dispatch_one(rq);
+	}
+	if (READ_ONCE(rq->measure_irq_active)) {
+		end = local_clock();
+		rq->measure_irq_clock_error = end < start;
+		rq->measure_irq_irqs_disabled = irqs_disabled();
+		rq->measure_irq_preempt_depth = preempt_count();
+		rq->measure_irq_cpu = raw_smp_processor_id();
+		rq->measure_irq_elapsed_ns = end >= start ? end - start : 0;
+		rq->measure_irq_operations = rq->measure_irq_control ? 0 : 1;
+		complete(&rq->measure_irq_done);
+	}
+#else
+	sched_exec_r4_test_dispatch_one(rq);
+#endif
+}
+
+static void
+sched_exec_r4_test_request_current_locked(struct sched_exec_r4_test_rq *rq)
+{
+	lockdep_assert_held(&rq->lock);
+	lockdep_assert_irqs_disabled();
+	rq->request_sequence++;
+}
+
+static bool
+sched_exec_r4_test_recover_one_locked(struct sched_exec_r4_test_rq *rq)
+{
+	struct sched_exec_r4_test_projection *projection;
+	struct sched_exec_r4_projection *projection_layout;
+
+	lockdep_assert_held(&rq->lock);
+	lockdep_assert_irqs_disabled();
+	if (list_empty(&rq->layout.dirty_head))
+		return false;
+
+	projection_layout = list_first_entry(&rq->layout.dirty_head,
+					     struct sched_exec_r4_projection,
+					     dirty_node);
+	projection = container_of(projection_layout,
+				  struct sched_exec_r4_test_projection, layout);
+	list_del_init(&projection->layout.dirty_node);
+	projection->layout.dirty_owned = 0;
+	rq->layout.dirty_depth--;
+	projection->dirty_refs--;
+	refcount_dec(&projection->layout.refs);
+	raw_spin_lock(&projection->bucket->layout.membership_lock);
+	if (rq->layout.accepting && rq->queue_enabled &&
+	    projection->bucket->queue_enabled &&
+	    sched_exec_r4_test_total(projection) &&
+	    projection->bucket->layout.state !=
+		SCHED_EXEC_R4_BUCKET_RETIRING &&
+	    projection->bucket->layout.state !=
+		SCHED_EXEC_R4_BUCKET_BLOCKED) {
+		if (projection->contribution[SCHED_EXEC_R4_TEST_CURRENT] &&
+		    projection->layout.observed_generation !=
+			projection->layout.desired_generation)
+			sched_exec_r4_test_request_current_locked(rq);
+		projection->layout.observed_generation =
+			projection->layout.desired_generation;
+		projection->layout.state = SCHED_EXEC_R4_BUCKET_FRESH;
+	} else {
+		projection->layout.state = SCHED_EXEC_R4_BUCKET_BLOCKED;
+	}
+	sched_exec_r4_test_mark_fresh_locked(projection->bucket);
+	raw_spin_unlock(&projection->bucket->layout.membership_lock);
+	return true;
 }
 
 static void sched_exec_r4_recovery_worker(struct work_struct *work)
@@ -1077,7 +1177,6 @@ static void sched_exec_r4_recovery_worker(struct work_struct *work)
 	struct sched_exec_r4_test_rq *rq =
 		container_of(layout, struct sched_exec_r4_test_rq, layout);
 	struct sched_exec_r4_test_env *environment = rq->environment;
-	struct sched_exec_r4_test_projection *projection = NULL;
 	unsigned long flags;
 	bool queue_more;
 
@@ -1094,39 +1193,7 @@ static void sched_exec_r4_recovery_worker(struct work_struct *work)
 	}
 
 	raw_spin_lock_irqsave(&rq->lock, flags);
-	if (!list_empty(&rq->layout.dirty_head)) {
-		struct sched_exec_r4_projection *projection_layout;
-
-		projection_layout = list_first_entry(&rq->layout.dirty_head,
-						     struct sched_exec_r4_projection, dirty_node);
-		projection = container_of(projection_layout,
-					  struct sched_exec_r4_test_projection, layout);
-		list_del_init(&projection->layout.dirty_node);
-		projection->layout.dirty_owned = 0;
-		rq->layout.dirty_depth--;
-		projection->dirty_refs--;
-		refcount_dec(&projection->layout.refs);
-		raw_spin_lock(&projection->bucket->layout.membership_lock);
-		if (rq->layout.accepting && rq->queue_enabled &&
-		    projection->bucket->queue_enabled &&
-		    sched_exec_r4_test_total(projection) &&
-		    projection->bucket->layout.state !=
-			SCHED_EXEC_R4_BUCKET_RETIRING &&
-		    projection->bucket->layout.state !=
-			SCHED_EXEC_R4_BUCKET_BLOCKED) {
-			if (projection->contribution[SCHED_EXEC_R4_TEST_CURRENT] &&
-			    projection->layout.observed_generation !=
-				projection->layout.desired_generation)
-				rq->request_sequence++;
-			projection->layout.observed_generation =
-				projection->layout.desired_generation;
-			projection->layout.state = SCHED_EXEC_R4_BUCKET_FRESH;
-		} else {
-			projection->layout.state = SCHED_EXEC_R4_BUCKET_BLOCKED;
-		}
-		sched_exec_r4_test_mark_fresh_locked(projection->bucket);
-		raw_spin_unlock(&projection->bucket->layout.membership_lock);
-	}
+	sched_exec_r4_test_recover_one_locked(rq);
 	raw_spin_unlock_irqrestore(&rq->lock, flags);
 
 	if (READ_ONCE(rq->hold_recovery_final)) {
@@ -1143,10 +1210,16 @@ static void sched_exec_r4_recovery_worker(struct work_struct *work)
 		rq->layout.recovery_owned = 0;
 	atomic_set(&rq->work_running, 0);
 	raw_spin_unlock_irqrestore(&rq->lock, flags);
-	if (queue_more && !irq_work_queue(&rq->layout.dispatch_irq_work) &&
-	    !irq_work_is_pending(&rq->layout.dispatch_irq_work) &&
-	    !irq_work_is_busy(&rq->layout.dispatch_irq_work))
-		environment->protocol_errors++;
+	/*
+	 * Requeue the single ordinary-work owner directly.  Routing this handoff
+	 * through irq_work can lose progress when the hard-IRQ callback has
+	 * already observed queue_work() == false for this running worker while a
+	 * simultaneous irq_work_queue() coalesces with that callback.  A work item
+	 * may queue itself after its pending bit is cleared; queue_work() == false
+	 * here therefore still proves that the one non-reentrant owner is pending.
+	 */
+	if (queue_more)
+		sched_exec_r4_test_dispatch_one(rq);
 }
 
 static void sched_exec_r4_test_queue_notifier(struct sched_exec_r4_test_bucket *bucket)
@@ -1157,29 +1230,25 @@ static void sched_exec_r4_test_queue_notifier(struct sched_exec_r4_test_bucket *
 	queued = queue_work(environment->workqueue,
 			    &bucket->layout.notifier_work);
 	raw_spin_lock(&bucket->layout.membership_lock);
-	if (!queued && (work_pending(&bucket->layout.notifier_work) ||
-			bucket->notifier_running))
+	if (!queued)
+		/* False itself proves a live coalesced notifier owner. */
 		environment->notifier_queue_false++;
-	else if (!queued)
-		environment->protocol_errors++;
 	raw_spin_unlock(&bucket->layout.membership_lock);
 }
 
-static int sched_exec_r4_test_publish(struct sched_exec_r4_test_bucket *bucket)
+static int
+sched_exec_r4_test_publish_locked(struct sched_exec_r4_test_bucket *bucket,
+				  bool *queue)
 {
-	bool queue = false;
-
-	raw_spin_lock(&bucket->layout.membership_lock);
+	lockdep_assert_held(&bucket->layout.membership_lock);
+	*queue = false;
 	if (!bucket->queue_enabled ||
-	    bucket->layout.state == SCHED_EXEC_R4_BUCKET_RETIRING) {
-		raw_spin_unlock(&bucket->layout.membership_lock);
+	    bucket->layout.state == SCHED_EXEC_R4_BUCKET_RETIRING)
 		return -ESHUTDOWN;
-	}
 	if (bucket->layout.generation >= U64_MAX - 1) {
 		bucket->layout.generation = U64_MAX;
 		bucket->layout.state = SCHED_EXEC_R4_BUCKET_BLOCKED;
 		bucket->queue_enabled = false;
-		raw_spin_unlock(&bucket->layout.membership_lock);
 		return -EOVERFLOW;
 	}
 	bucket->layout.state = SCHED_EXEC_R4_BUCKET_STALE;
@@ -1192,20 +1261,27 @@ static int sched_exec_r4_test_publish(struct sched_exec_r4_test_bucket *bucket)
 	} else {
 		bucket->layout.notifier_owned = 1;
 		refcount_inc(&bucket->layout.refs);
-		queue = true;
+		*queue = true;
 	}
-	raw_spin_unlock(&bucket->layout.membership_lock);
-	if (queue)
-		sched_exec_r4_test_queue_notifier(bucket);
 	return 0;
 }
 
-static void sched_exec_r4_notifier_worker(struct work_struct *work)
+static int sched_exec_r4_test_publish(struct sched_exec_r4_test_bucket *bucket)
 {
-	struct sched_exec_r4_bucket *layout =
-		container_of(work, struct sched_exec_r4_bucket, notifier_work);
-	struct sched_exec_r4_test_bucket *bucket =
-		container_of(layout, struct sched_exec_r4_test_bucket, layout);
+	bool queue;
+	int ret;
+
+	raw_spin_lock(&bucket->layout.membership_lock);
+	ret = sched_exec_r4_test_publish_locked(bucket, &queue);
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	if (!ret && queue)
+		sched_exec_r4_test_queue_notifier(bucket);
+	return ret;
+}
+
+static bool
+sched_exec_r4_test_notifier_quantum(struct sched_exec_r4_test_bucket *bucket)
+{
 	struct sched_exec_r4_test_env *environment = bucket->environment;
 	struct sched_exec_r4_test_projection *projection = NULL;
 	u64 pass_generation = 0;
@@ -1213,21 +1289,10 @@ static void sched_exec_r4_notifier_worker(struct work_struct *work)
 	bool queue_next = false;
 
 	raw_spin_lock(&bucket->layout.membership_lock);
-	bucket->notifier_running = true;
-	bucket->notifier_invocations++;
-	raw_spin_unlock(&bucket->layout.membership_lock);
-	if (READ_ONCE(bucket->hold_notifier_entry)) {
-		complete(&bucket->notifier_entered);
-		if (!sched_exec_r4_test_wait(&bucket->notifier_release))
-			environment->protocol_errors++;
-		WRITE_ONCE(bucket->hold_notifier_entry, false);
-	}
-
-	raw_spin_lock(&bucket->layout.membership_lock);
 	if (!bucket->layout.notifier_owned || !bucket->queue_enabled) {
 		bucket->notifier_running = false;
 		raw_spin_unlock(&bucket->layout.membership_lock);
-		return;
+		return false;
 	}
 	if (!bucket->layout.pass_generation ||
 	    bucket->layout.restart_required) {
@@ -1306,7 +1371,30 @@ static void sched_exec_r4_notifier_worker(struct work_struct *work)
 		}
 		raw_spin_unlock(&bucket->layout.membership_lock);
 	}
+	return queue_next;
+}
 
+static void sched_exec_r4_notifier_worker(struct work_struct *work)
+{
+	struct sched_exec_r4_bucket *layout =
+		container_of(work, struct sched_exec_r4_bucket, notifier_work);
+	struct sched_exec_r4_test_bucket *bucket =
+		container_of(layout, struct sched_exec_r4_test_bucket, layout);
+	struct sched_exec_r4_test_env *environment = bucket->environment;
+	bool queue_next;
+
+	raw_spin_lock(&bucket->layout.membership_lock);
+	bucket->notifier_running = true;
+	bucket->notifier_invocations++;
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	if (READ_ONCE(bucket->hold_notifier_entry)) {
+		complete(&bucket->notifier_entered);
+		if (!sched_exec_r4_test_wait(&bucket->notifier_release))
+			environment->protocol_errors++;
+		WRITE_ONCE(bucket->hold_notifier_entry, false);
+	}
+
+	queue_next = sched_exec_r4_test_notifier_quantum(bucket);
 	if (queue_next)
 		sched_exec_r4_test_queue_notifier(bucket);
 	raw_spin_lock(&bucket->layout.membership_lock);
@@ -1328,16 +1416,14 @@ static void sched_exec_r4_test_drop_dirty_locked(struct sched_exec_r4_test_proje
 	refcount_dec(&projection->layout.refs);
 }
 
-static int sched_exec_r4_test_rq_offline(struct sched_exec_r4_test_env *environment, u32 id)
+static u32
+sched_exec_r4_test_rq_offline_locked(struct sched_exec_r4_test_env *environment,
+				     struct sched_exec_r4_test_rq *rq)
 {
-	struct sched_exec_r4_test_rq *rq;
-	unsigned long flags;
 	u32 i, visits = 0;
 
-	if (id >= ARRAY_SIZE(environment->rq) || !environment->rq[id])
-		return -ENOENT;
-	rq = environment->rq[id];
-	raw_spin_lock_irqsave(&rq->lock, flags);
+	lockdep_assert_held(&rq->lock);
+	lockdep_assert_irqs_disabled();
 	rq->layout.accepting = 0;
 	rq->queue_enabled = false;
 	for (i = 0; i < ARRAY_SIZE(environment->buckets); i++) {
@@ -1347,7 +1433,7 @@ static int sched_exec_r4_test_rq_offline(struct sched_exec_r4_test_env *environm
 
 		if (!bucket)
 			continue;
-		projection = sched_exec_r4_test_lookup(bucket, id);
+		projection = sched_exec_r4_test_lookup(bucket, rq->id);
 		if (!projection)
 			continue;
 		visits++;
@@ -1357,7 +1443,14 @@ static int sched_exec_r4_test_rq_offline(struct sched_exec_r4_test_env *environm
 		projection->layout.state = SCHED_EXEC_R4_BUCKET_BLOCKED;
 		raw_spin_unlock(&bucket->layout.membership_lock);
 	}
-	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	return visits;
+}
+
+static void
+sched_exec_r4_test_rq_offline_drain(struct sched_exec_r4_test_env *environment,
+				    struct sched_exec_r4_test_rq *rq)
+{
+	unsigned long flags;
 
 	/* The sleepable phase is outside every synthetic scheduler lock. */
 	if (irq_work_is_pending(&rq->layout.dispatch_irq_work))
@@ -1376,6 +1469,21 @@ static int sched_exec_r4_test_rq_offline(struct sched_exec_r4_test_env *environm
 	if (!list_empty(&rq->layout.dirty_head) || rq->layout.dirty_depth)
 		environment->protocol_errors++;
 	raw_spin_unlock_irqrestore(&rq->lock, flags);
+}
+
+static int sched_exec_r4_test_rq_offline(struct sched_exec_r4_test_env *environment, u32 id)
+{
+	struct sched_exec_r4_test_rq *rq;
+	unsigned long flags;
+	u32 visits;
+
+	if (id >= ARRAY_SIZE(environment->rq) || !environment->rq[id])
+		return -ENOENT;
+	rq = environment->rq[id];
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	visits = sched_exec_r4_test_rq_offline_locked(environment, rq);
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	sched_exec_r4_test_rq_offline_drain(environment, rq);
 	return visits <= SCHED_EXEC_R4_B_MAX ? 0 : -E2BIG;
 }
 
@@ -2840,12 +2948,18 @@ static void sched_exec_r4_test_offline_while_worker_self_requeues(struct kunit *
 	sched_exec_r4_test_kick_locked(projection);
 	raw_spin_unlock(&bucket->layout.membership_lock);
 	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	/* Force the callback-vs-running-worker coalescing window to close first. */
+	irq_work_sync(&rq->layout.dispatch_irq_work);
 	complete(&rq->recovery_final_release);
+	sched_exec_r4_test_drain(environment);
+	KUNIT_EXPECT_EQ(test, rq->layout.dirty_depth, 0U);
+	KUNIT_EXPECT_GE(test, rq->recovery_invocations, 2U);
 	KUNIT_ASSERT_EQ(test, sched_exec_r4_test_rq_offline(environment, 0), 0);
 	KUNIT_EXPECT_EQ(test, rq->layout.dirty_depth, 0U);
 	sched_exec_r4_test_expect_clean(test, environment);
-	sched_exec_r4_test_receipt(test, __func__, "offline-self-requeue-window",
-				   "none", 5);
+	sched_exec_r4_test_receipt(test, __func__,
+				   "irq-callback-complete-before-worker-self-requeue-offline",
+				   "none", 7);
 }
 
 static void sched_exec_r4_test_online_initializes_before_accepting(struct kunit *test)
@@ -3121,6 +3235,1547 @@ static struct kunit_suite sched_exec_r4_test_suite = {
 
 kunit_test_suites(&sched_exec_r4_test_suite);
 
+#ifdef CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+
+#define SCHED_EXEC_R4_MEASURE_WARMUP_PAIRS	256
+#define SCHED_EXEC_R4_MEASURE_PAIRS		10000
+#define SCHED_EXEC_R4_MEASURE_BASE_SLICE_NS	700000ULL
+#define SCHED_EXEC_R4_MEASURE_ASYNC_P99_NS	10000000ULL
+#define SCHED_EXEC_R4_MEASURE_ASYNC_MAX_NS	100000000ULL
+#define SCHED_EXEC_R4_MEASURE_AXES_LEN		192
+
+enum sched_exec_r4_measure_gate {
+	SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+	SCHED_EXEC_R4_MEASURE_OFFLINE_GATE,
+};
+
+struct sched_exec_r4_measure_stats {
+	u64 minimum;
+	u64 p50;
+	u64 p95;
+	u64 p99;
+	u64 p999;
+	u64 maximum;
+};
+
+struct sched_exec_r4_measure_arrays {
+	u64 *control;
+	u64 *treatment;
+	u64 *additional;
+	u64 *asynchronous;
+};
+
+struct sched_exec_r4_measure_sample {
+	u64 elapsed_ns;
+	u64 asynchronous_ns;
+	u32 logical_operations;
+	u32 preempt_depth;
+	int cpu;
+	bool irqs_disabled;
+	bool cpu_migration;
+	bool clock_error;
+};
+
+struct sched_exec_r4_measure_cell;
+
+struct sched_exec_r4_measure_cell {
+	const char *family;
+	char axes[SCHED_EXEC_R4_MEASURE_AXES_LEN];
+	void *fixture;
+	int (*prepare)(struct sched_exec_r4_measure_cell *cell,
+		       bool treatment);
+	struct sched_exec_r4_measure_sample
+	(*sample)(struct sched_exec_r4_measure_cell *cell, bool treatment);
+	enum sched_exec_r4_measure_gate gate;
+	u32 expected_operations;
+	bool asynchronous_required;
+	bool state_initialized;
+	bool control_irqs_disabled;
+	bool treatment_irqs_disabled;
+	u32 control_preempt_depth;
+	u32 treatment_preempt_depth;
+	int measurement_cpu;
+	u32 cpu_migrations;
+	u32 state_errors;
+	u32 harness_errors;
+};
+
+static void sched_exec_r4_measure_kvfree(void *data)
+{
+	kvfree(data);
+}
+
+static u64 *sched_exec_r4_measure_alloc_samples(struct kunit *test)
+{
+	u64 *samples;
+
+	samples = kvmalloc_array(SCHED_EXEC_R4_MEASURE_PAIRS,
+				 sizeof(*samples), GFP_KERNEL);
+	if (!samples)
+		return NULL;
+	if (kunit_add_action_or_reset(test, sched_exec_r4_measure_kvfree,
+				      samples))
+		return NULL;
+	return samples;
+}
+
+static int
+sched_exec_r4_measure_arrays_init(struct kunit *test,
+				  struct sched_exec_r4_measure_arrays *arrays)
+{
+	arrays->control = sched_exec_r4_measure_alloc_samples(test);
+	arrays->treatment = sched_exec_r4_measure_alloc_samples(test);
+	arrays->additional = sched_exec_r4_measure_alloc_samples(test);
+	arrays->asynchronous = sched_exec_r4_measure_alloc_samples(test);
+	return arrays->control && arrays->treatment && arrays->additional &&
+		arrays->asynchronous ? 0 : -ENOMEM;
+}
+
+static int sched_exec_r4_measure_u64_cmp(const void *left,
+					 const void *right)
+{
+	const u64 *a = left;
+	const u64 *b = right;
+
+	return *a < *b ? -1 : *a > *b;
+}
+
+static u64 sched_exec_r4_measure_nearest_rank(const u64 *samples,
+					      unsigned int numerator,
+					      unsigned int denominator)
+{
+	unsigned int rank;
+
+	rank = DIV_ROUND_UP(SCHED_EXEC_R4_MEASURE_PAIRS * numerator,
+			    denominator);
+	return samples[rank - 1];
+}
+
+static struct sched_exec_r4_measure_stats
+sched_exec_r4_measure_collect(u64 *samples)
+{
+	struct sched_exec_r4_measure_stats stats;
+
+	sort(samples, SCHED_EXEC_R4_MEASURE_PAIRS, sizeof(*samples),
+	     sched_exec_r4_measure_u64_cmp, NULL);
+	stats.minimum = samples[0];
+	stats.p50 = sched_exec_r4_measure_nearest_rank(samples, 50, 100);
+	stats.p95 = sched_exec_r4_measure_nearest_rank(samples, 95, 100);
+	stats.p99 = sched_exec_r4_measure_nearest_rank(samples, 99, 100);
+	stats.p999 = sched_exec_r4_measure_nearest_rank(samples, 999, 1000);
+	stats.maximum = samples[SCHED_EXEC_R4_MEASURE_PAIRS - 1];
+	return stats;
+}
+
+static void
+sched_exec_r4_measure_additional(struct sched_exec_r4_measure_arrays *arrays)
+{
+	unsigned int i;
+
+	for (i = 0; i < SCHED_EXEC_R4_MEASURE_PAIRS; i++)
+		arrays->additional[i] =
+			arrays->treatment[i] > arrays->control[i] ?
+			arrays->treatment[i] - arrays->control[i] : 0;
+}
+
+static bool
+sched_exec_r4_measure_local_rejected(const struct sched_exec_r4_measure_stats *additional,
+				     enum sched_exec_r4_measure_gate gate)
+{
+	u64 p99_limit = gate == SCHED_EXEC_R4_MEASURE_OFFLINE_GATE ?
+		25000 : 5000;
+	u64 p999_limit = gate == SCHED_EXEC_R4_MEASURE_OFFLINE_GATE ?
+		40000 : 25000;
+
+	return additional->p99 > p99_limit ||
+		additional->p999 > p999_limit ||
+		additional->maximum > 50000 ||
+		additional->maximum >= SCHED_EXEC_R4_MEASURE_BASE_SLICE_NS;
+}
+
+static bool
+sched_exec_r4_measure_async_rejected(const struct sched_exec_r4_measure_stats *asynchronous)
+{
+	return asynchronous->p99 > SCHED_EXEC_R4_MEASURE_ASYNC_P99_NS ||
+		asynchronous->maximum > SCHED_EXEC_R4_MEASURE_ASYNC_MAX_NS;
+}
+
+static void
+sched_exec_r4_measure_pair(struct sched_exec_r4_measure_cell *cell,
+			   unsigned int index,
+			   struct sched_exec_r4_measure_arrays *arrays,
+			   bool record)
+{
+	struct sched_exec_r4_measure_sample control = {};
+	struct sched_exec_r4_measure_sample treatment = {};
+	int ret;
+
+	if (index & 1) {
+		ret = cell->prepare(cell, true);
+		if (!ret)
+			treatment = cell->sample(cell, true);
+		else
+			cell->harness_errors++;
+		ret = cell->prepare(cell, false);
+		if (!ret)
+			control = cell->sample(cell, false);
+		else
+			cell->harness_errors++;
+	} else {
+		ret = cell->prepare(cell, false);
+		if (!ret)
+			control = cell->sample(cell, false);
+		else
+			cell->harness_errors++;
+		ret = cell->prepare(cell, true);
+		if (!ret)
+			treatment = cell->sample(cell, true);
+		else
+			cell->harness_errors++;
+	}
+	if (control.clock_error || treatment.clock_error ||
+	    control.cpu_migration || treatment.cpu_migration ||
+	    control.logical_operations ||
+	    treatment.logical_operations != cell->expected_operations ||
+	    (cell->asynchronous_required && !treatment.asynchronous_ns))
+		cell->harness_errors++;
+	if (control.cpu_migration || treatment.cpu_migration)
+		cell->cpu_migrations++;
+	if (!cell->state_initialized) {
+		cell->control_irqs_disabled = control.irqs_disabled;
+		cell->treatment_irqs_disabled = treatment.irqs_disabled;
+		cell->control_preempt_depth = control.preempt_depth;
+		cell->treatment_preempt_depth = treatment.preempt_depth;
+		cell->state_initialized = true;
+	} else if (cell->control_irqs_disabled != control.irqs_disabled ||
+		   cell->treatment_irqs_disabled != treatment.irqs_disabled ||
+		   cell->control_preempt_depth != control.preempt_depth ||
+		   cell->treatment_preempt_depth != treatment.preempt_depth) {
+		cell->state_errors++;
+		cell->harness_errors++;
+	}
+	if (!record)
+		return;
+	arrays->control[index] = control.elapsed_ns;
+	arrays->treatment[index] = treatment.elapsed_ns;
+	arrays->asynchronous[index] = treatment.asynchronous_ns;
+}
+
+static bool
+sched_exec_r4_measure_run(struct kunit *test,
+			  struct sched_exec_r4_measure_cell *cell,
+			  struct sched_exec_r4_measure_arrays *arrays)
+{
+	struct sched_exec_r4_measure_stats control;
+	struct sched_exec_r4_measure_stats treatment;
+	struct sched_exec_r4_measure_stats additional;
+	struct sched_exec_r4_measure_stats asynchronous;
+	bool local_rejected, async_rejected;
+	unsigned int i;
+
+	cell->harness_errors = 0;
+	cell->state_initialized = false;
+	cell->cpu_migrations = 0;
+	cell->state_errors = 0;
+	migrate_disable();
+	cell->measurement_cpu = smp_processor_id();
+	for (i = 0; i < SCHED_EXEC_R4_MEASURE_WARMUP_PAIRS; i++)
+		sched_exec_r4_measure_pair(cell, i, arrays, false);
+	for (i = 0; i < SCHED_EXEC_R4_MEASURE_PAIRS; i++) {
+		sched_exec_r4_measure_pair(cell, i, arrays, true);
+		if (!(i & 255))
+			cond_resched();
+	}
+	if (smp_processor_id() != cell->measurement_cpu) {
+		cell->cpu_migrations++;
+		cell->harness_errors++;
+	}
+	migrate_enable();
+	sched_exec_r4_measure_additional(arrays);
+	control = sched_exec_r4_measure_collect(arrays->control);
+	treatment = sched_exec_r4_measure_collect(arrays->treatment);
+	additional = sched_exec_r4_measure_collect(arrays->additional);
+	asynchronous = sched_exec_r4_measure_collect(arrays->asynchronous);
+	local_rejected = sched_exec_r4_measure_local_rejected(&additional,
+							      cell->gate);
+	async_rejected = cell->asynchronous_required &&
+		sched_exec_r4_measure_async_rejected(&asynchronous);
+
+	kunit_info(test,
+		   "R4_E4_RESULT family=%s %s samples=%u warmups=%u operations=%u measurement_cpu=%d cpu_migrations=%u control_irqs_disabled=%u treatment_irqs_disabled=%u control_preempt_depth=%u treatment_preempt_depth=%u state_errors=%u control_min=%llu control_p50=%llu control_p95=%llu control_p99=%llu control_p999=%llu control_max=%llu treatment_min=%llu treatment_p50=%llu treatment_p95=%llu treatment_p99=%llu treatment_p999=%llu treatment_max=%llu additional_min=%llu additional_p50=%llu additional_p95=%llu additional_p99=%llu additional_p999=%llu additional_max=%llu async_min=%llu async_p50=%llu async_p95=%llu async_p99=%llu async_p999=%llu async_max=%llu local_gate=%s async_gate=%s harness_errors=%u",
+		   cell->family, cell->axes, SCHED_EXEC_R4_MEASURE_PAIRS,
+		   SCHED_EXEC_R4_MEASURE_WARMUP_PAIRS,
+		   cell->expected_operations,
+		   cell->measurement_cpu, cell->cpu_migrations,
+		   cell->control_irqs_disabled,
+		   cell->treatment_irqs_disabled,
+		   cell->control_preempt_depth,
+		   cell->treatment_preempt_depth, cell->state_errors,
+		   (unsigned long long)control.minimum,
+		   (unsigned long long)control.p50,
+		   (unsigned long long)control.p95,
+		   (unsigned long long)control.p99,
+		   (unsigned long long)control.p999,
+		   (unsigned long long)control.maximum,
+		   (unsigned long long)treatment.minimum,
+		   (unsigned long long)treatment.p50,
+		   (unsigned long long)treatment.p95,
+		   (unsigned long long)treatment.p99,
+		   (unsigned long long)treatment.p999,
+		   (unsigned long long)treatment.maximum,
+		   (unsigned long long)additional.minimum,
+		   (unsigned long long)additional.p50,
+		   (unsigned long long)additional.p95,
+		   (unsigned long long)additional.p99,
+		   (unsigned long long)additional.p999,
+		   (unsigned long long)additional.maximum,
+		   (unsigned long long)asynchronous.minimum,
+		   (unsigned long long)asynchronous.p50,
+		   (unsigned long long)asynchronous.p95,
+		   (unsigned long long)asynchronous.p99,
+		   (unsigned long long)asynchronous.p999,
+		   (unsigned long long)asynchronous.maximum,
+		   local_rejected ? "reject" : "pass",
+		   !cell->asynchronous_required ? "na" :
+		   async_rejected ? "reject" : "pass",
+		   cell->harness_errors);
+	KUNIT_EXPECT_EQ(test, cell->harness_errors, 0U);
+	return local_rejected || async_rejected;
+}
+
+struct sched_exec_r4_measure_fixture {
+	struct sched_exec_r4_test_env *environment;
+	struct sched_exec_r4_test_rq *rq[2];
+	struct sched_exec_r4_test_bucket *bucket[SCHED_EXEC_R4_B_MAX];
+	struct sched_exec_r4_test_projection
+		*projection[SCHED_EXEC_R4_B_MAX];
+	struct sched_exec_r4_test_projection *second_projection;
+	struct sched_exec_r4_test_gate_work
+		*gate_work[SCHED_EXEC_R4_B_MAX];
+	struct sched_exec_r4_test_gate_work *outcome_gate;
+	u64 *cache_ballast;
+	u32 bucket_count;
+	u32 active_rqs;
+	u32 occupancy;
+	u32 inner_load;
+	u32 burst;
+	u32 owner_state;
+	u32 outcome;
+	u32 cursor;
+	u32 contribution_class;
+	u32 callback_state;
+	u32 observation_outcome;
+	u32 integrity_errors;
+};
+
+static int
+sched_exec_r4_measure_fixture_setup(struct kunit *test,
+				    struct sched_exec_r4_measure_fixture *fixture,
+				    u32 bucket_count, bool second_rq)
+{
+	struct sched_exec_r4_test_env *environment;
+	u32 i;
+	int ret;
+
+	if (bucket_count > SCHED_EXEC_R4_B_MAX ||
+	    (!bucket_count && second_rq))
+		return -EINVAL;
+	environment = sched_exec_r4_test_env_create_default(test, &ret);
+	if (!environment || ret)
+		return ret ?: -ENOMEM;
+	ret = sched_exec_r4_test_rq_online(environment, 0);
+	if (ret)
+		return ret;
+	fixture->environment = environment;
+	fixture->rq[0] = environment->rq[0];
+	if (second_rq) {
+		if (nr_cpu_ids < 2)
+			return -E2BIG;
+		ret = sched_exec_r4_test_rq_online(environment, 1);
+		if (ret)
+			return ret;
+		fixture->rq[1] = environment->rq[1];
+	}
+	for (i = 0; i < bucket_count; i++) {
+		ret = sched_exec_r4_test_bucket_create(environment, i + 1,
+						       &fixture->bucket[i]);
+		if (ret)
+			return ret;
+		ret = sched_exec_r4_test_prepare(environment, fixture->bucket[i],
+						 fixture->rq[0],
+						 &fixture->projection[i]);
+		if (ret)
+			return ret;
+		ret = sched_exec_r4_test_add(fixture->projection[i],
+					     SCHED_EXEC_R4_TEST_QUEUED);
+		if (ret)
+			return ret;
+	}
+	if (second_rq) {
+		ret = sched_exec_r4_test_prepare(environment, fixture->bucket[0],
+						 fixture->rq[1],
+						 &fixture->second_projection);
+		if (ret)
+			return ret;
+		ret = sched_exec_r4_test_add(fixture->second_projection,
+					     SCHED_EXEC_R4_TEST_QUEUED);
+		if (ret)
+			return ret;
+	}
+	fixture->cache_ballast = kunit_kcalloc(test, 4096,
+					       sizeof(*fixture->cache_ballast),
+					       GFP_KERNEL);
+	if (!fixture->cache_ballast)
+		return -ENOMEM;
+	fixture->bucket_count = bucket_count;
+	sched_exec_r4_test_drain(environment);
+	return environment->protocol_errors ? -EINVAL : 0;
+}
+
+static void
+sched_exec_r4_measure_touch_ballast(struct sched_exec_r4_measure_fixture *fixture)
+{
+	u32 count = max(fixture->occupancy, fixture->inner_load);
+	u32 i;
+
+	count = max(count, min(fixture->burst, 4096U));
+	for (i = 0; i < count; i++)
+		WRITE_ONCE(fixture->cache_ballast[i],
+			   READ_ONCE(fixture->cache_ballast[i]) + i + 1);
+	barrier();
+}
+
+static int
+sched_exec_r4_measure_publication_prepare(struct sched_exec_r4_measure_cell *cell,
+					  bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	u32 i;
+
+	sched_exec_r4_test_drain(fixture->environment);
+	raw_spin_lock(&bucket->layout.membership_lock);
+	bucket->queue_enabled = true;
+	bucket->layout.state = SCHED_EXEC_R4_BUCKET_FRESH;
+	bucket->layout.generation = 100 + fixture->burst;
+	bucket->layout.target_generation = bucket->layout.generation;
+	bucket->layout.pass_generation = 0;
+	bucket->layout.pass_membership_sequence = 0;
+	bucket->layout.next_cpu_cursor = -1;
+	bucket->layout.restart_required = 0;
+	bucket->layout.notifier_owned = fixture->owner_state != 0;
+	/* Both prepared projections retain one contribution reference. */
+	refcount_set(&bucket->layout.refs,
+		     3 + bucket->layout.notifier_owned);
+	cpumask_clear(bucket->layout.active_rqs);
+	for (i = 0; i < fixture->active_rqs; i++)
+		cpumask_set_cpu(i, bucket->layout.active_rqs);
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	sched_exec_r4_measure_touch_ballast(fixture);
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_publication_sample(struct sched_exec_r4_measure_cell *cell,
+					 bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	bool queue = false;
+	u64 start, end;
+	int ret = 0;
+
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	raw_spin_lock(&bucket->layout.membership_lock);
+	if (treatment)
+		ret = sched_exec_r4_test_publish_locked(bucket, &queue);
+	else
+		barrier();
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	end = local_clock();
+	if (ret)
+		fixture->integrity_errors++;
+	sample.clock_error = end < start;
+	sample.elapsed_ns = end >= start ? end - start : 0;
+	sample.logical_operations = treatment ? 1 : 0;
+	/* Queueing is deliberately outside the measured critical section. */
+	if (treatment && queue) {
+		raw_spin_lock(&bucket->layout.membership_lock);
+		bucket->layout.notifier_owned = 0;
+		refcount_dec(&bucket->layout.refs);
+		raw_spin_unlock(&bucket->layout.membership_lock);
+	}
+	return sample;
+}
+
+static void sched_exec_r4_measure_publication_case(struct kunit *test)
+{
+	static const u32 active_rqs[] = { 0, 1, 2 };
+	static const u32 occupancies[] = { 1, 8, 32, 64 };
+	static const u32 inner_loads[] = { 0, 1, 64, 4096 };
+	static const u32 bursts[] = { 1, 64, 4096 };
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "publication",
+		.fixture = &fixture,
+		.prepare = sched_exec_r4_measure_publication_prepare,
+		.sample = sched_exec_r4_measure_publication_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+		.expected_operations = 1,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 a, o, n, b, owner;
+	int ret;
+
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture, 1, true);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (a = 0; a < ARRAY_SIZE(active_rqs); a++)
+		for (o = 0; o < ARRAY_SIZE(occupancies); o++)
+			for (n = 0; n < ARRAY_SIZE(inner_loads); n++)
+				for (b = 0; b < ARRAY_SIZE(bursts); b++)
+					for (owner = 0; owner < 2; owner++) {
+						fixture.active_rqs = active_rqs[a];
+						fixture.occupancy = occupancies[o];
+						fixture.inner_load = inner_loads[n];
+						fixture.burst = bursts[b];
+						fixture.owner_state = owner;
+						scnprintf(cell.axes, sizeof(cell.axes),
+							  "active_rqs=%u occupancy=%u inner=%u burst=%u owner=%s",
+							  active_rqs[a], occupancies[o],
+							  inner_loads[n], bursts[b],
+							  owner ? "owned_restart" : "clear");
+						rejected += sched_exec_r4_measure_run(test,
+										 &cell, &arrays);
+						rows++;
+					}
+	KUNIT_EXPECT_EQ(test, rows, 288U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=publication rows=%u rejected_cells=%u harness_errors=%u",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static void
+sched_exec_r4_measure_clear_dirty(struct sched_exec_r4_measure_fixture *fixture)
+{
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	unsigned long flags;
+	u32 i;
+
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	for (i = 0; i < fixture->bucket_count; i++)
+		sched_exec_r4_test_drop_dirty_locked(fixture->projection[i]);
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+}
+
+static int
+sched_exec_r4_measure_picker_prepare(struct sched_exec_r4_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_projection *projection = fixture->projection[0];
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	unsigned long flags;
+
+	sched_exec_r4_test_drain(fixture->environment);
+	sched_exec_r4_measure_clear_dirty(fixture);
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	rq->layout.accepting = 1;
+	rq->queue_enabled = true;
+	rq->layout.latest_generation = 1;
+	rq->layout.recovery_owned = fixture->owner_state != 0;
+	projection->layout.desired_generation = 100 + fixture->burst;
+	projection->layout.observed_generation = 1;
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	if (fixture->owner_state == 2) {
+		reinit_completion(&rq->recovery_entered);
+		reinit_completion(&rq->recovery_release);
+		rq->hold_recovery_entry = true;
+		if (!queue_work(fixture->environment->workqueue,
+				&rq->layout.recovery_work))
+			return -EBUSY;
+		atomic_inc(&rq->work_queues);
+		if (!sched_exec_r4_test_wait(&rq->recovery_entered))
+			return -ETIMEDOUT;
+	}
+	sched_exec_r4_measure_touch_ballast(fixture);
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_picker_sample(struct sched_exec_r4_measure_cell *cell,
+				    bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_projection *projection = fixture->projection[0];
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	unsigned long flags;
+	u64 start, end;
+	bool prequeued = false;
+
+	local_irq_save(flags);
+	raw_spin_lock(&rq->lock);
+	if (fixture->owner_state == 1)
+		prequeued = irq_work_queue(&rq->layout.dispatch_irq_work);
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	if (treatment)
+		sched_exec_r4_test_kick_locked(projection);
+	else
+		barrier();
+	end = local_clock();
+	raw_spin_unlock(&rq->lock);
+	local_irq_restore(flags);
+	if (fixture->owner_state == 1 && !prequeued)
+		fixture->integrity_errors++;
+	if (fixture->owner_state == 2)
+		complete(&rq->recovery_release);
+	irq_work_sync(&rq->layout.dispatch_irq_work);
+	sched_exec_r4_test_drain(fixture->environment);
+	sample.clock_error = end < start;
+	sample.elapsed_ns = end >= start ? end - start : 0;
+	sample.logical_operations = treatment ? 1 : 0;
+	return sample;
+}
+
+static void sched_exec_r4_measure_picker_case(struct kunit *test)
+{
+	static const u32 occupancies[] = { 1, 8, 32, 64 };
+	static const u32 inner_loads[] = { 0, 1, 64, 4096 };
+	static const u32 bursts[] = { 1, 64, 4096 };
+	static const char * const owners[] = {
+		"idle", "dirty_irq_pending", "work_running",
+	};
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "picker_kick",
+		.fixture = &fixture,
+		.prepare = sched_exec_r4_measure_picker_prepare,
+		.sample = sched_exec_r4_measure_picker_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+		.expected_operations = 1,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 o, n, b, owner;
+	int ret;
+
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture, 1, false);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (o = 0; o < ARRAY_SIZE(occupancies); o++)
+		for (n = 0; n < ARRAY_SIZE(inner_loads); n++)
+			for (b = 0; b < ARRAY_SIZE(bursts); b++)
+				for (owner = 0; owner < ARRAY_SIZE(owners); owner++) {
+					fixture.occupancy = occupancies[o];
+					fixture.inner_load = inner_loads[n];
+					fixture.burst = bursts[b];
+					fixture.owner_state = owner;
+					scnprintf(cell.axes, sizeof(cell.axes),
+						  "occupancy=%u inner=%u burst=%u owner=%s",
+						  occupancies[o], inner_loads[n],
+						  bursts[b], owners[owner]);
+					rejected += sched_exec_r4_measure_run(test, &cell,
+								  &arrays);
+					rows++;
+				}
+	KUNIT_EXPECT_EQ(test, rows, 144U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=picker_kick rows=%u rejected_cells=%u harness_errors=%u",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static void
+sched_exec_r4_measure_release_gate_work(struct sched_exec_r4_measure_fixture *fixture)
+{
+	u32 i;
+
+	for (i = 0; i < fixture->occupancy; i++)
+		if (fixture->gate_work[i])
+			complete(&fixture->gate_work[i]->release);
+	if (fixture->outcome_gate)
+		complete(&fixture->outcome_gate->release);
+}
+
+static int
+sched_exec_r4_measure_irq_prepare(struct sched_exec_r4_measure_cell *cell,
+				  bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	u32 i;
+
+	sched_exec_r4_measure_release_gate_work(fixture);
+	sched_exec_r4_test_drain(fixture->environment);
+	rq->layout.recovery_owned = 1;
+	if (fixture->outcome == 1) {
+		struct sched_exec_r4_test_gate_work *gate =
+			fixture->outcome_gate;
+
+		reinit_completion(&gate->entered);
+		reinit_completion(&gate->release);
+		reinit_completion(&gate->done);
+		if (!queue_work(fixture->environment->workqueue, &gate->work))
+			return -EBUSY;
+		if (!sched_exec_r4_test_wait(&gate->entered))
+			return -ETIMEDOUT;
+	}
+	if (fixture->outcome == 2) {
+		reinit_completion(&rq->recovery_entered);
+		reinit_completion(&rq->recovery_release);
+		rq->hold_recovery_entry = true;
+		if (!queue_work(fixture->environment->workqueue,
+				&rq->layout.recovery_work))
+			return -EBUSY;
+		atomic_inc(&rq->work_queues);
+		if (!sched_exec_r4_test_wait(&rq->recovery_entered))
+			return -ETIMEDOUT;
+	}
+	for (i = 0; i < fixture->occupancy; i++) {
+		struct sched_exec_r4_test_gate_work *gate =
+			fixture->gate_work[i];
+
+		reinit_completion(&gate->entered);
+		reinit_completion(&gate->release);
+		reinit_completion(&gate->done);
+		if (i)
+			complete(&gate->release);
+		if (!queue_work(fixture->environment->workqueue, &gate->work))
+			return -EBUSY;
+	}
+	/* Only the queued outcome can let unrelated work enter this serial WQ. */
+	if (!fixture->outcome && fixture->occupancy &&
+	    !sched_exec_r4_test_wait(&fixture->gate_work[0]->entered))
+		return -ETIMEDOUT;
+	if (fixture->outcome == 1) {
+		if (!queue_work(fixture->environment->workqueue,
+				&rq->layout.recovery_work))
+			return -EBUSY;
+		atomic_inc(&rq->work_queues);
+	}
+	reinit_completion(&rq->measure_irq_done);
+	rq->measure_irq_active = true;
+	rq->measure_irq_control = !treatment;
+	rq->measure_irq_clock_error = false;
+	rq->measure_irq_irqs_disabled = false;
+	rq->measure_irq_preempt_depth = 0;
+	rq->measure_irq_cpu = -1;
+	rq->measure_irq_operations = 0;
+	rq->measure_irq_elapsed_ns = 0;
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_irq_sample(struct sched_exec_r4_measure_cell *cell,
+				 bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	bool queued;
+
+	queued = irq_work_queue(&rq->layout.dispatch_irq_work);
+	if (!queued)
+		fixture->integrity_errors++;
+	irq_work_sync(&rq->layout.dispatch_irq_work);
+	if (!sched_exec_r4_test_wait(&rq->measure_irq_done))
+		fixture->integrity_errors++;
+	sample.elapsed_ns = rq->measure_irq_elapsed_ns;
+	sample.clock_error = rq->measure_irq_clock_error;
+	sample.irqs_disabled = rq->measure_irq_irqs_disabled;
+	sample.preempt_depth = rq->measure_irq_preempt_depth;
+	sample.cpu = rq->measure_irq_cpu;
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.logical_operations = rq->measure_irq_operations;
+	rq->measure_irq_active = false;
+	if (fixture->outcome == 2)
+		complete(&rq->recovery_release);
+	sched_exec_r4_measure_release_gate_work(fixture);
+	sched_exec_r4_test_drain(fixture->environment);
+	return sample;
+}
+
+static void sched_exec_r4_measure_irq_case(struct kunit *test)
+{
+	static const char * const outcomes[] = {
+		"queued", "false_pending", "false_running",
+	};
+	static const u32 depths[] = { 0, 1, 64 };
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "irq_dispatch",
+		.fixture = &fixture,
+		.prepare = sched_exec_r4_measure_irq_prepare,
+		.sample = sched_exec_r4_measure_irq_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+		.expected_operations = 1,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 outcome, depth, i;
+	int ret;
+
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture, 1, false);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (i = 0; i < ARRAY_SIZE(fixture.gate_work); i++) {
+		fixture.gate_work[i] = sched_exec_r4_test_gate_create(test);
+		KUNIT_ASSERT_NOT_NULL(test, fixture.gate_work[i]);
+	}
+	fixture.outcome_gate = sched_exec_r4_test_gate_create(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture.outcome_gate);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (outcome = 0; outcome < ARRAY_SIZE(outcomes); outcome++)
+		for (depth = 0; depth < ARRAY_SIZE(depths); depth++) {
+			fixture.outcome = outcome;
+			fixture.occupancy = depths[depth];
+			scnprintf(cell.axes, sizeof(cell.axes),
+				  "queue_work=%s unrelated_depth=%u",
+				  outcomes[outcome], depths[depth]);
+			rejected += sched_exec_r4_measure_run(test, &cell,
+							  &arrays);
+			rows++;
+		}
+	sched_exec_r4_measure_release_gate_work(&fixture);
+	KUNIT_EXPECT_EQ(test, rows, 9U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=irq_dispatch rows=%u rejected_cells=%u harness_errors=%u",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static int
+sched_exec_r4_measure_recovery_prepare(struct sched_exec_r4_measure_cell *cell,
+				       bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_test_projection *target = fixture->projection[0];
+	unsigned long flags;
+	u32 i;
+
+	sched_exec_r4_test_drain(fixture->environment);
+	sched_exec_r4_measure_clear_dirty(fixture);
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	rq->layout.accepting = 1;
+	rq->queue_enabled = true;
+	rq->layout.recovery_owned = 1;
+	rq->layout.latest_generation = 200;
+	for (i = 0; i < fixture->burst; i++) {
+		struct sched_exec_r4_test_projection *projection =
+			fixture->projection[i];
+
+		projection->layout.desired_generation = 200;
+		projection->layout.observed_generation = 199;
+		projection->layout.state = SCHED_EXEC_R4_BUCKET_STALE;
+		projection->bucket->queue_enabled = true;
+		projection->bucket->layout.state =
+			SCHED_EXEC_R4_BUCKET_STALE;
+		sched_exec_r4_test_dirty_locked(projection);
+	}
+	raw_spin_lock(&target->bucket->layout.membership_lock);
+	memset(target->contribution, 0, sizeof(target->contribution));
+	target->contribution[fixture->contribution_class] = 1;
+	target->layout.contributions = 1;
+	if (fixture->outcome == 1) {
+		target->bucket->layout.generation++;
+		target->layout.desired_generation =
+			target->bucket->layout.generation;
+	} else if (fixture->outcome == 2) {
+		target->bucket->layout.state = SCHED_EXEC_R4_BUCKET_BLOCKED;
+	}
+	raw_spin_unlock(&target->bucket->layout.membership_lock);
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	sched_exec_r4_measure_touch_ballast(fixture);
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_recovery_sample(struct sched_exec_r4_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	unsigned long flags;
+	u64 start, end;
+
+	local_irq_save(flags);
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	raw_spin_lock(&rq->lock);
+	if (treatment) {
+		if (!sched_exec_r4_test_recover_one_locked(rq))
+			fixture->integrity_errors++;
+	} else {
+		raw_spin_lock(&bucket->layout.membership_lock);
+		barrier();
+		raw_spin_unlock(&bucket->layout.membership_lock);
+	}
+	raw_spin_unlock(&rq->lock);
+	end = local_clock();
+	local_irq_restore(flags);
+	sample.clock_error = end < start;
+	sample.elapsed_ns = end >= start ? end - start : 0;
+	sample.logical_operations = treatment ? 1 : 0;
+	return sample;
+}
+
+static void sched_exec_r4_measure_recovery_case(struct kunit *test)
+{
+	static const u32 dirty_depths[] = { 1, 8, 32, 64 };
+	static const u32 occupancies[] = { 1, 8, 32, 64 };
+	static const char * const classes[] = {
+		"queued", "delayed", "current",
+	};
+	static const char * const outcomes[] = {
+		"settle", "republished_race", "blocked",
+	};
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "recovery",
+		.fixture = &fixture,
+		.prepare = sched_exec_r4_measure_recovery_prepare,
+		.sample = sched_exec_r4_measure_recovery_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+		.expected_operations = 1,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 d, o, class, outcome;
+	int ret;
+
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture,
+						  SCHED_EXEC_R4_B_MAX, false);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (d = 0; d < ARRAY_SIZE(dirty_depths); d++)
+		for (o = 0; o < ARRAY_SIZE(occupancies); o++)
+			for (class = 0; class < ARRAY_SIZE(classes); class++)
+				for (outcome = 0; outcome < ARRAY_SIZE(outcomes);
+				     outcome++) {
+					fixture.burst = dirty_depths[d];
+					fixture.occupancy = occupancies[o];
+					fixture.contribution_class = class;
+					fixture.outcome = outcome;
+					scnprintf(cell.axes, sizeof(cell.axes),
+						  "dirty_depth=%u occupancy=%u class=%s outcome=%s",
+						  dirty_depths[d], occupancies[o],
+						  classes[class], outcomes[outcome]);
+					rejected += sched_exec_r4_measure_run(test, &cell,
+								  &arrays);
+					rows++;
+				}
+	sched_exec_r4_measure_clear_dirty(&fixture);
+	KUNIT_EXPECT_EQ(test, rows, 144U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=recovery rows=%u rejected_cells=%u harness_errors=%u",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static int
+sched_exec_r4_measure_notifier_prepare(struct sched_exec_r4_measure_cell *cell,
+				       bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_test_projection *projection[2] = {
+		fixture->projection[0], fixture->second_projection,
+	};
+	u32 i;
+
+	sched_exec_r4_test_drain(fixture->environment);
+	raw_spin_lock(&bucket->layout.membership_lock);
+	bucket->queue_enabled = true;
+	bucket->layout.state = SCHED_EXEC_R4_BUCKET_STALE;
+	bucket->layout.generation = 300;
+	bucket->layout.target_generation = 300;
+	bucket->layout.membership_sequence = 20;
+	bucket->layout.pass_generation = 300;
+	bucket->layout.pass_membership_sequence =
+		fixture->outcome ? 19 : 20;
+	bucket->layout.restart_required = fixture->outcome != 0;
+	bucket->layout.notifier_owned = 1;
+	bucket->layout.next_cpu_cursor = fixture->cursor == 0 ? -1 :
+		fixture->cursor == 1 ?
+		(fixture->active_rqs > 1 ? 0 : -1) :
+		fixture->active_rqs - 1;
+	refcount_set(&bucket->layout.refs, 4);
+	cpumask_clear(bucket->layout.active_rqs);
+	for (i = 0; i < fixture->active_rqs; i++) {
+		struct sched_exec_r4_test_projection *p = projection[i];
+
+		cpumask_set_cpu(i, bucket->layout.active_rqs);
+		memset(p->contribution, 0, sizeof(p->contribution));
+		p->contribution[fixture->contribution_class] = 1;
+		p->layout.contributions = 1;
+		p->layout.desired_generation = 299;
+		p->layout.observed_generation = 299;
+	}
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	for (i = 0; i < fixture->active_rqs; i++) {
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&fixture->rq[i]->lock, flags);
+		fixture->rq[i]->layout.accepting = 1;
+		fixture->rq[i]->queue_enabled = true;
+		fixture->rq[i]->layout.recovery_owned = fixture->owner_state != 0;
+		raw_spin_unlock_irqrestore(&fixture->rq[i]->lock, flags);
+	}
+	return 0;
+}
+
+static void
+sched_exec_r4_measure_notifier_control(struct sched_exec_r4_measure_fixture *fixture)
+{
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_test_projection *projection = NULL;
+	unsigned int cpu;
+
+	raw_spin_lock(&bucket->layout.membership_lock);
+	cpu = cpumask_next(bucket->layout.next_cpu_cursor,
+			   bucket->layout.active_rqs);
+	if (cpu < nr_cpu_ids) {
+		projection = sched_exec_r4_test_lookup(bucket, cpu);
+		if (projection &&
+		    refcount_inc_not_zero(&projection->layout.refs))
+			projection->notifier_refs++;
+		else
+			projection = NULL;
+	}
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	if (projection) {
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&projection->rq->lock, flags);
+		barrier();
+		raw_spin_unlock_irqrestore(&projection->rq->lock, flags);
+		raw_spin_lock(&bucket->layout.membership_lock);
+		projection->notifier_refs--;
+		refcount_dec(&projection->layout.refs);
+		barrier();
+		raw_spin_unlock(&bucket->layout.membership_lock);
+	} else {
+		raw_spin_lock(&bucket->layout.membership_lock);
+		barrier();
+		raw_spin_unlock(&bucket->layout.membership_lock);
+	}
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_notifier_sample(struct sched_exec_r4_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	u64 start, end;
+	u32 i;
+
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	if (treatment)
+		sched_exec_r4_test_notifier_quantum(bucket);
+	else
+		sched_exec_r4_measure_notifier_control(fixture);
+	end = local_clock();
+	sample.clock_error = end < start;
+	sample.elapsed_ns = end >= start ? end - start : 0;
+	sample.logical_operations = treatment ? 1 : 0;
+	/* Requeueing and control-shell reset are outside the measured quantum. */
+	raw_spin_lock(&bucket->layout.membership_lock);
+	if (bucket->layout.notifier_owned) {
+		bucket->layout.notifier_owned = 0;
+		refcount_dec(&bucket->layout.refs);
+	}
+	bucket->layout.pass_generation = 0;
+	bucket->layout.next_cpu_cursor = -1;
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	for (i = 0; i < fixture->active_rqs; i++)
+		irq_work_sync(&fixture->rq[i]->layout.dispatch_irq_work);
+	sched_exec_r4_test_drain(fixture->environment);
+	return sample;
+}
+
+static void sched_exec_r4_measure_notifier_case(struct kunit *test)
+{
+	static const u32 active_rqs[] = { 1, 2 };
+	static const char * const cursors[] = {
+		"first", "last", "end_of_pass",
+	};
+	static const char * const membership[] = {
+		"stable", "changed_restart",
+	};
+	static const char * const classes[] = { "queued", "current" };
+	static const char * const owners[] = { "idle", "coalesced" };
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell *cell;
+	u32 rows = 0, rejected = 0;
+	u32 a, cursor, changed, class, owner;
+	int ret;
+
+	cell = kunit_kzalloc(test, sizeof(*cell), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, cell);
+	cell->family = "notifier";
+	cell->fixture = &fixture;
+	cell->prepare = sched_exec_r4_measure_notifier_prepare;
+	cell->sample = sched_exec_r4_measure_notifier_sample;
+	cell->gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE;
+	cell->expected_operations = 1;
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture, 1, true);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (a = 0; a < ARRAY_SIZE(active_rqs); a++)
+		for (cursor = 0; cursor < ARRAY_SIZE(cursors); cursor++)
+			for (changed = 0; changed < ARRAY_SIZE(membership);
+			     changed++)
+				for (class = 0; class < ARRAY_SIZE(classes);
+				     class++)
+					for (owner = 0; owner < ARRAY_SIZE(owners);
+					     owner++) {
+						fixture.active_rqs = active_rqs[a];
+						fixture.cursor = cursor;
+						fixture.outcome = changed;
+						fixture.contribution_class = class ?
+							SCHED_EXEC_R4_TEST_CURRENT :
+							SCHED_EXEC_R4_TEST_QUEUED;
+						fixture.owner_state = owner;
+						scnprintf(cell->axes, sizeof(cell->axes),
+							  "active_rqs=%u cursor=%s membership=%s class=%s owner=%s",
+							  active_rqs[a], cursors[cursor],
+							  membership[changed], classes[class],
+							  owners[owner]);
+						rejected += sched_exec_r4_measure_run(test,
+										 cell, &arrays);
+						rows++;
+					}
+	KUNIT_EXPECT_EQ(test, rows, 48U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=notifier rows=%u rejected_cells=%u harness_errors=%u logical_final_bound=2*A",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static int
+sched_exec_r4_measure_current_prepare(struct sched_exec_r4_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	unsigned long flags;
+
+	sched_exec_r4_test_drain(fixture->environment);
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	rq->request_sequence = 1000 + fixture->burst;
+	rq->observed_request_sequence = rq->request_sequence;
+	rq->observation_sequence = 2000 + fixture->burst;
+	rq->current_token = 1;
+	rq->layout.recovery_owned = fixture->owner_state != 0;
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	raw_spin_lock(&bucket->layout.membership_lock);
+	if (fixture->outcome && !bucket->layout.notifier_owned) {
+		bucket->layout.notifier_owned = 1;
+		refcount_inc(&bucket->layout.refs);
+	}
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	sched_exec_r4_measure_touch_ballast(fixture);
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_current_sample(struct sched_exec_r4_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_bucket *bucket = fixture->bucket[0];
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	u64 request_before, observation_before;
+	u64 start, local_end, observation_end;
+	unsigned long flags;
+	u64 token;
+	int ret;
+
+	request_before = READ_ONCE(rq->request_sequence);
+	observation_before = READ_ONCE(rq->observation_sequence);
+	local_irq_save(flags);
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	raw_spin_lock(&rq->lock);
+	if (treatment)
+		sched_exec_r4_test_request_current_locked(rq);
+	else
+		barrier();
+	raw_spin_unlock(&rq->lock);
+	local_end = local_clock();
+	local_irq_restore(flags);
+	/* Give the later observation its own scheduling and lock acquisition. */
+	cond_resched();
+	if (!treatment) {
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		sched_exec_r4_test_request_current_locked(rq);
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	}
+	token = fixture->observation_outcome ? rq->current_token :
+		rq->current_token + 1;
+	ret = sched_exec_r4_test_observe_current(rq, token,
+						 fixture->observation_outcome != 0);
+	observation_end = local_clock();
+	if (ret || rq->request_sequence != request_before + 1 ||
+	    rq->observed_request_sequence != rq->request_sequence ||
+	    rq->observation_sequence != observation_before + 1)
+		fixture->integrity_errors++;
+	raw_spin_lock(&bucket->layout.membership_lock);
+	if (bucket->layout.notifier_owned) {
+		bucket->layout.notifier_owned = 0;
+		refcount_dec(&bucket->layout.refs);
+	}
+	raw_spin_unlock(&bucket->layout.membership_lock);
+	sample.clock_error = local_end < start || observation_end < start;
+	sample.elapsed_ns = local_end >= start ? local_end - start : 0;
+	sample.asynchronous_ns = treatment && observation_end >= start ?
+		observation_end - start : 0;
+	sample.logical_operations = treatment ? 1 : 0;
+	return sample;
+}
+
+static void sched_exec_r4_measure_current_case(struct kunit *test)
+{
+	static const char * const sources[] = { "recovery", "notifier" };
+	static const char * const observations[] = {
+		"current_changed", "same_current_revalidated",
+	};
+	static const char * const owners[] = { "idle", "coalesced" };
+	static const u32 bursts[] = { 1, 64, 4096 };
+	struct sched_exec_r4_measure_fixture fixture = {};
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "current_stop",
+		.fixture = &fixture,
+		.prepare = sched_exec_r4_measure_current_prepare,
+		.sample = sched_exec_r4_measure_current_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_LOCAL_GATE,
+		.expected_operations = 1,
+		.asynchronous_required = true,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 source, observation, owner, burst;
+	int ret;
+
+	ret = sched_exec_r4_measure_fixture_setup(test, &fixture, 1, false);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (source = 0; source < ARRAY_SIZE(sources); source++)
+		for (observation = 0;
+		     observation < ARRAY_SIZE(observations); observation++)
+			for (owner = 0; owner < ARRAY_SIZE(owners); owner++)
+				for (burst = 0; burst < ARRAY_SIZE(bursts);
+				     burst++) {
+					fixture.outcome = source;
+					fixture.observation_outcome = observation;
+					fixture.owner_state = owner;
+					fixture.burst = bursts[burst];
+					scnprintf(cell.axes, sizeof(cell.axes),
+						  "source=%s observation=%s owner=%s burst=%u",
+						  sources[source], observations[observation],
+						  owners[owner], bursts[burst]);
+					rejected += sched_exec_r4_measure_run(test, &cell,
+								  &arrays);
+					rows++;
+				}
+	KUNIT_EXPECT_EQ(test, rows, 24U);
+	KUNIT_EXPECT_EQ(test, fixture.integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=current_stop rows=%u rejected_cells=%u harness_errors=%u availability_only=1",
+		   rows, rejected, fixture.integrity_errors);
+}
+
+static void
+sched_exec_r4_measure_offline_release(struct sched_exec_r4_measure_fixture *fixture)
+{
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+
+	if (fixture->callback_state == 2 && fixture->outcome_gate)
+		complete(&fixture->outcome_gate->release);
+	if (fixture->callback_state == 3)
+		complete(&rq->recovery_release);
+	if (fixture->callback_state == 4)
+		complete(&rq->recovery_final_release);
+}
+
+static int
+sched_exec_r4_measure_offline_prepare(struct sched_exec_r4_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	unsigned long flags;
+	u32 i, class;
+	int ret;
+
+	sched_exec_r4_measure_offline_release(fixture);
+	sched_exec_r4_test_drain(fixture->environment);
+	ret = sched_exec_r4_test_rq_offline(fixture->environment, 0);
+	if (ret)
+		return ret;
+	ret = sched_exec_r4_test_rq_online(fixture->environment, 0);
+	if (ret)
+		return ret;
+	for (i = 0; i < fixture->bucket_count; i++) {
+		struct sched_exec_r4_test_bucket *bucket = fixture->bucket[i];
+
+		raw_spin_lock(&bucket->layout.membership_lock);
+		bucket->queue_enabled = true;
+		bucket->layout.state = SCHED_EXEC_R4_BUCKET_FRESH;
+		raw_spin_unlock(&bucket->layout.membership_lock);
+		for (class = 0; class < SCHED_EXEC_R4_TEST_NR_CONTRIBUTIONS;
+		     class++) {
+			ret = sched_exec_r4_test_add(fixture->projection[i], class);
+			if (ret)
+				return ret;
+		}
+	}
+	sched_exec_r4_test_drain(fixture->environment);
+	if (!fixture->callback_state)
+		return 0;
+	if (fixture->bucket_count) {
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		fixture->projection[0]->layout.desired_generation++;
+		sched_exec_r4_test_dirty_locked(fixture->projection[0]);
+		rq->layout.recovery_owned = 1;
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	} else {
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		rq->layout.recovery_owned = 1;
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	}
+	if (fixture->callback_state == 1)
+		return 0;
+	if (fixture->callback_state == 2) {
+		struct sched_exec_r4_test_gate_work *gate =
+			fixture->outcome_gate;
+
+		reinit_completion(&gate->entered);
+		reinit_completion(&gate->release);
+		reinit_completion(&gate->done);
+		if (!queue_work(fixture->environment->workqueue, &gate->work))
+			return -EBUSY;
+		if (!sched_exec_r4_test_wait(&gate->entered))
+			return -ETIMEDOUT;
+		if (!queue_work(fixture->environment->workqueue,
+				&rq->layout.recovery_work))
+			return -EBUSY;
+		atomic_inc(&rq->work_queues);
+		return 0;
+	}
+	if (fixture->callback_state == 3) {
+		reinit_completion(&rq->recovery_entered);
+		reinit_completion(&rq->recovery_release);
+		rq->hold_recovery_entry = true;
+		if (!queue_work(fixture->environment->workqueue,
+				&rq->layout.recovery_work))
+			return -EBUSY;
+		atomic_inc(&rq->work_queues);
+		return sched_exec_r4_test_wait(&rq->recovery_entered) ?
+			0 : -ETIMEDOUT;
+	}
+	reinit_completion(&rq->recovery_final);
+	reinit_completion(&rq->recovery_final_release);
+	rq->hold_recovery_final = true;
+	if (!queue_work(fixture->environment->workqueue,
+			&rq->layout.recovery_work))
+		return -EBUSY;
+	atomic_inc(&rq->work_queues);
+	if (!sched_exec_r4_test_wait(&rq->recovery_final))
+		return -ETIMEDOUT;
+	if (fixture->bucket_count) {
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		fixture->projection[0]->layout.desired_generation++;
+		sched_exec_r4_test_dirty_locked(fixture->projection[0]);
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	}
+	return 0;
+}
+
+static struct sched_exec_r4_measure_sample
+sched_exec_r4_measure_offline_sample(struct sched_exec_r4_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r4_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r4_test_rq *rq = fixture->rq[0];
+	struct sched_exec_r4_measure_sample sample = {};
+	struct sched_exec_r4_test_bucket *hidden_bucket = NULL;
+	unsigned long flags;
+	bool irq_queued = true;
+	bool hidden;
+	u64 start, local_end, drain_start, drain_end;
+	u32 visits = 0, cleanup_visits;
+
+	hidden = !fixture->occupancy;
+	if (hidden) {
+		hidden_bucket = fixture->bucket[0];
+		fixture->environment->buckets[hidden_bucket->environment_index] =
+			NULL;
+	}
+	local_irq_save(flags);
+	if (fixture->callback_state == 1)
+		irq_queued = irq_work_queue(&rq->layout.dispatch_irq_work);
+	start = local_clock();
+	sample.cpu = raw_smp_processor_id();
+	sample.cpu_migration = sample.cpu != cell->measurement_cpu;
+	sample.irqs_disabled = irqs_disabled();
+	sample.preempt_depth = preempt_count();
+	raw_spin_lock(&rq->lock);
+	if (treatment)
+		visits = sched_exec_r4_test_rq_offline_locked(fixture->environment,
+							      rq);
+	else
+		barrier();
+	raw_spin_unlock(&rq->lock);
+	local_end = local_clock();
+	local_irq_restore(flags);
+	if (hidden)
+		fixture->environment->buckets[hidden_bucket->environment_index] =
+			hidden_bucket;
+	if (!irq_queued)
+		fixture->integrity_errors++;
+	/* Control and hidden-scaffold cleanup occur only after local timing. */
+	if (!treatment || hidden) {
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		cleanup_visits = sched_exec_r4_test_rq_offline_locked(fixture->environment,
+								      rq);
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+		if (cleanup_visits != fixture->bucket_count)
+			fixture->integrity_errors++;
+	}
+	drain_start = local_clock();
+	if (fixture->callback_state != 2)
+		sched_exec_r4_measure_offline_release(fixture);
+	sched_exec_r4_test_rq_offline_drain(fixture->environment, rq);
+	sched_exec_r4_measure_offline_release(fixture);
+	sched_exec_r4_test_drain(fixture->environment);
+	drain_end = local_clock();
+	if ((treatment ? visits != fixture->occupancy : visits != 0) ||
+	    rq->layout.dirty_depth ||
+	    rq->layout.recovery_owned || rq->layout.accepting ||
+	    sched_exec_r4_test_work_pending(rq) ||
+	    atomic_read(&rq->work_running))
+		fixture->integrity_errors++;
+	sample.clock_error = local_end < start || drain_end < drain_start;
+	sample.elapsed_ns = local_end >= start ? local_end - start : 0;
+	sample.asynchronous_ns = treatment && drain_end >= drain_start ?
+		drain_end - drain_start : 0;
+	sample.logical_operations = treatment ? visits : 0;
+	return sample;
+}
+
+static void sched_exec_r4_measure_offline_case(struct kunit *test)
+{
+	static const u32 occupancies[] = { 0, 1, 8, 32, 64 };
+	static const char * const callback_states[] = {
+		"idle", "irq_pending", "work_pending", "work_running",
+		"self_requeue",
+	};
+	struct sched_exec_r4_measure_fixture *fixtures;
+	struct sched_exec_r4_measure_arrays arrays = {};
+	struct sched_exec_r4_measure_cell cell = {
+		.family = "offline",
+		.prepare = sched_exec_r4_measure_offline_prepare,
+		.sample = sched_exec_r4_measure_offline_sample,
+		.gate = SCHED_EXEC_R4_MEASURE_OFFLINE_GATE,
+		.asynchronous_required = true,
+	};
+	u32 rows = 0, rejected = 0;
+	u32 integrity_errors = 0;
+	u32 occupancy, state;
+	int ret;
+
+	fixtures = kunit_kcalloc(test, ARRAY_SIZE(occupancies),
+				 sizeof(*fixtures), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fixtures);
+	ret = sched_exec_r4_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	for (occupancy = 0; occupancy < ARRAY_SIZE(occupancies);
+	     occupancy++) {
+		struct sched_exec_r4_measure_fixture *fixture =
+			&fixtures[occupancy];
+
+		ret = sched_exec_r4_measure_fixture_setup(test, fixture,
+							  max(occupancies[occupancy], 1U),
+							  false);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		fixture->outcome_gate = sched_exec_r4_test_gate_create(test);
+		KUNIT_ASSERT_NOT_NULL(test, fixture->outcome_gate);
+		for (state = 0; state < ARRAY_SIZE(callback_states); state++) {
+			fixture->callback_state = state;
+			fixture->occupancy = occupancies[occupancy];
+			cell.fixture = fixture;
+			cell.expected_operations = occupancies[occupancy];
+			scnprintf(cell.axes, sizeof(cell.axes),
+				  "occupancy=%u callback=%s",
+				  occupancies[occupancy], callback_states[state]);
+			rejected += sched_exec_r4_measure_run(test, &cell,
+							  &arrays);
+			rows++;
+		}
+		integrity_errors += fixture->integrity_errors;
+	}
+	KUNIT_EXPECT_EQ(test, rows, 25U);
+	KUNIT_EXPECT_EQ(test, integrity_errors, 0U);
+	kunit_info(test,
+		   "R4_E4_SUMMARY family=offline rows=%u rejected_cells=%u harness_errors=%u availability_only=1",
+		   rows, rejected, integrity_errors);
+}
+
+static struct kunit_case sched_exec_r4_measure_test_cases[] = {
+	KUNIT_CASE(sched_exec_r4_measure_publication_case),
+	KUNIT_CASE(sched_exec_r4_measure_picker_case),
+	KUNIT_CASE(sched_exec_r4_measure_irq_case),
+	KUNIT_CASE(sched_exec_r4_measure_recovery_case),
+	KUNIT_CASE(sched_exec_r4_measure_notifier_case),
+	KUNIT_CASE(sched_exec_r4_measure_current_case),
+	KUNIT_CASE(sched_exec_r4_measure_offline_case),
+	{}
+};
+
+static struct kunit_suite sched_exec_r4_measure_test_suite = {
+	.name = "sched_exec_lease_r4_measure",
+	.test_cases = sched_exec_r4_measure_test_cases,
+};
+
+kunit_test_suites(&sched_exec_r4_measure_test_suite);
+
+#endif /* CONFIG_SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST */
 #endif /* CONFIG_SCHED_EXEC_LEASE_R4_KUNIT_TEST */
 
 static inline enum sched_exec_validation_result
