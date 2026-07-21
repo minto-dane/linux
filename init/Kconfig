@@ -944,6 +944,22 @@ config SCHED_EXEC_LEASE_R4_KUNIT_TEST
 	  register a CPU hotplug callback, enforce an execution lease, define an
 	  ABI, provide a security boundary, or approve production use.
 
+config SCHED_EXEC_LEASE_R4_MEASURE_KUNIT_TEST
+	bool "KUnit measurement of R4 scheduler execution lease local quanta"
+	depends on SCHED_EXEC_LEASE_R4_KUNIT_TEST && KUNIT=y
+	default n
+	help
+	  Build the disposable P5A-R4 E4 local-quantum measurement suite.
+	  The suite measures only synthetic publication, picker kick, hard-IRQ
+	  dispatch, one-projection recovery, notifier, current observation, and
+	  CPU-offline/drain fixtures in this translation unit. It is not selected
+	  by KUNIT_ALL_TESTS.
+
+	  This option does not attach private state to a live scheduler object,
+	  add a scheduler or CPU-hotplug hook, enforce an execution lease, define
+	  an ABI, establish a bare-metal latency or performance claim, or approve
+	  the prototype for production use.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
