@@ -919,6 +919,20 @@ config SCHED_EXEC_LEASE_LAYOUT_PROBE
 	  domains, provide a security boundary, provide hypervisor-grade
 	  isolation, or define a userspace ABI.
 
+config SCHED_EXEC_LEASE_R6_LAYOUT_PROBE
+	bool "Build-only R6 domain-forest layout probe"
+	depends on SCHED_EXEC_LEASE && SCHED_EXEC_LEASE_LAYOUT_PROBE
+	depends on DEBUG_KERNEL && SMP && CGROUP_SCHED && FAIR_GROUP_SCHED
+	depends on !SCHED_AUTOGROUP
+	default n
+	help
+	  Build private R6 slot, top-tree, and per-rq layout symbols for
+	  architecture-local validation. No object is constructed or attached
+	  to scheduler or cgroup state, and scheduler behavior is unchanged.
+
+	  This option does not enforce execution leases, isolate tasks or
+	  domains, define a userspace ABI, or provide a security boundary.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL
