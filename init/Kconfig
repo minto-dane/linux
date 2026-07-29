@@ -947,6 +947,22 @@ config SCHED_EXEC_LEASE_R6_KUNIT_TEST
 	  isolate tasks or domains, define a userspace ABI, or provide a
 	  security boundary.
 
+config SCHED_EXEC_LEASE_R6_MEASURE_KUNIT_TEST
+	bool "KUnit measurement of R6 domain-forest local quanta"
+	depends on SCHED_EXEC_LEASE_R6_KUNIT_TEST && KUNIT=y
+	default n
+	help
+	  Build the disposable P5A-R6 E4 local-quantum measurement suite.
+	  It measures only private same-translation-unit synthetic descriptor,
+	  fixed-tree, mask, handoff, current-observation, and offline-drain
+	  fixtures. Ordinary EEVDF selection remains outside the measured
+	  interval, and KUNIT_ALL_TESTS does not select this option.
+
+	  This option does not attach state to a live scheduler object, add a
+	  scheduler or CPU-hotplug hook, enforce an execution lease, define an
+	  ABI, establish a bare-metal latency or performance claim, or approve
+	  the prototype for production use.
+
 config UCLAMP_TASK
 	bool "Enable utilization clamping for RT/FAIR tasks"
 	depends on CPU_FREQ_GOV_SCHEDUTIL

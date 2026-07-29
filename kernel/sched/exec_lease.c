@@ -31,6 +31,11 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_R6_MEASURE_KUNIT_TEST
+#include <linux/sched/clock.h>
+#include <linux/sort.h>
+#endif
 #endif
 
 #include "sched.h"
@@ -666,17 +671,15 @@ sched_exec_r6_test_left_biased_div(s64 runtime, u64 weight)
 }
 
 static unsigned int
-sched_exec_r6_test_reconcile_mask(struct sched_exec_r6_test_fixture *fixture,
-				  u64 new_mask, u64 generation,
-				  unsigned int *visits)
+sched_exec_r6_reconcile_locked(struct sched_exec_r6_test_fixture *fixture,
+			       u64 new_mask, u64 generation,
+			       unsigned int *visits)
 {
 	u64 old_mask = fixture->rq->control.observed_allowed_mask;
 	u64 changed = old_mask ^ new_mask;
-	unsigned long flags;
 	unsigned int slot;
 	unsigned int changed_count = 0;
 
-	raw_spin_lock_irqsave(&fixture->lock, flags);
 	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++) {
 		u64 bit = BIT_ULL(slot);
 
@@ -696,24 +699,63 @@ sched_exec_r6_test_reconcile_mask(struct sched_exec_r6_test_fixture *fixture,
 	}
 	fixture->rq->control.observed_allowed_mask = new_mask;
 	fixture->rq->control.observed_generation = generation;
+
+	return changed_count;
+}
+
+static unsigned int
+sched_exec_r6_test_reconcile_mask(struct sched_exec_r6_test_fixture *fixture,
+				  u64 new_mask, u64 generation,
+				  unsigned int *visits)
+{
+	unsigned long flags;
+	unsigned int changed_count;
+	u64 gen = generation;
+
+	raw_spin_lock_irqsave(&fixture->lock, flags);
+	changed_count = sched_exec_r6_reconcile_locked(fixture, new_mask, gen,
+						       visits);
 	raw_spin_unlock_irqrestore(&fixture->lock, flags);
 
 	return changed_count;
 }
 
 static bool
+sched_exec_r6_test_descriptor_valid_counted(const struct sched_exec_r6_test_descriptor *descriptor,
+					    u64 generation,
+					    u32 *checks)
+{
+	bool sealed, generation_valid, slot_map_valid, root_valid;
+	bool profile_valid, digest_valid;
+
+	if (checks)
+		(*checks)++;
+	if (!descriptor)
+		return false;
+
+	sealed = descriptor->sealed;
+	generation_valid = descriptor->generation == generation;
+	slot_map_valid = descriptor->slot_map_digest ==
+			 SCHED_EXEC_R6_TEST_SLOT_MAP_DIGEST;
+	root_valid = descriptor->domain_root_digest ==
+		     SCHED_EXEC_R6_TEST_ROOT_DIGEST;
+	profile_valid = descriptor->equal_weight_profile ==
+			SCHED_EXEC_R6_TEST_PROFILE;
+	digest_valid = descriptor->descriptor_digest ==
+		       SCHED_EXEC_R6_TEST_DESCRIPTOR_DIGEST;
+	if (checks)
+		*checks += 6;
+
+	return sealed & generation_valid & slot_map_valid & root_valid &
+	       profile_valid & digest_valid;
+}
+
+static bool
 sched_exec_r6_test_descriptor_valid(const struct sched_exec_r6_test_descriptor *descriptor,
 				    u64 generation)
 {
-	return descriptor && descriptor->sealed &&
-	       descriptor->generation == generation &&
-	       descriptor->slot_map_digest ==
-		       SCHED_EXEC_R6_TEST_SLOT_MAP_DIGEST &&
-	       descriptor->domain_root_digest ==
-		       SCHED_EXEC_R6_TEST_ROOT_DIGEST &&
-	       descriptor->equal_weight_profile == SCHED_EXEC_R6_TEST_PROFILE &&
-	       descriptor->descriptor_digest ==
-		       SCHED_EXEC_R6_TEST_DESCRIPTOR_DIGEST;
+	return sched_exec_r6_test_descriptor_valid_counted(descriptor,
+							    generation, NULL);
 }
 
 static bool
@@ -723,21 +765,49 @@ sched_exec_r6_test_hierarchy_valid(enum sched_exec_r6_test_hierarchy_fault fault
 }
 
 static bool
-sched_exec_r6_test_task_valid(struct sched_exec_r6_test_fixture *fixture,
-			      const struct sched_exec_r6_test_task *task)
+sched_exec_r6_test_task_valid_counted(struct sched_exec_r6_test_fixture *fixture,
+				      const struct sched_exec_r6_test_task *task,
+				      u32 *checks)
 {
 	struct sched_exec_r6_test_descriptor *descriptor =
 		rcu_dereference_protected(fixture->published, 1);
+	bool slot_valid = task->slot < SCHED_EXEC_R6_B_MAX;
+	bool descriptor_valid;
+	bool cpu_valid = false;
+	bool domain_valid = false;
+	bool generation_valid = false;
+	bool mask_valid = false;
 
-	return task->slot < SCHED_EXEC_R6_B_MAX &&
-	       sched_exec_r6_test_descriptor_valid(descriptor,
-						   task->generation) &&
-	       cpumask_test_cpu(fixture->rq->control.cpu,
-				&descriptor->allowed_cpus) &&
-	       task->domain_id == fixture->rq->slots[task->slot].domain_id &&
-	       task->generation ==
-		       fixture->rq->slots[task->slot].slot_generation &&
-	       descriptor->allowed_mask & BIT_ULL(task->slot);
+	if (checks)
+		(*checks)++;
+	descriptor_valid =
+		sched_exec_r6_test_descriptor_valid_counted(descriptor,
+							    task->generation,
+							    checks);
+	if (descriptor) {
+		cpu_valid = cpumask_test_cpu(fixture->rq->control.cpu,
+					     &descriptor->allowed_cpus);
+		if (slot_valid) {
+			domain_valid = task->domain_id ==
+				fixture->rq->slots[task->slot].domain_id;
+			generation_valid = task->generation ==
+				fixture->rq->slots[task->slot].slot_generation;
+			mask_valid = descriptor->allowed_mask &
+				BIT_ULL(task->slot);
+		}
+	}
+	if (checks)
+		*checks += 4;
+
+	return slot_valid & descriptor_valid & cpu_valid & domain_valid &
+	       generation_valid & mask_valid;
+}
+
+static bool
+sched_exec_r6_test_task_valid(struct sched_exec_r6_test_fixture *fixture,
+			      const struct sched_exec_r6_test_task *task)
+{
+	return sched_exec_r6_test_task_valid_counted(fixture, task, NULL);
 }
 
 static bool
@@ -796,25 +866,29 @@ sched_exec_r6_test_migrate(struct sched_exec_r6_test_fixture *fixture,
 }
 
 static void
+sched_exec_r6_test_revoke_current_locked(struct sched_exec_r6_test_fixture *fixture)
+{
+	fixture->rq->control.observed_allowed_mask &=
+		~BIT_ULL(fixture->current_slot);
+	fixture->stop_request_seq++;
+}
+
+static void
 sched_exec_r6_test_revoke_current(struct sched_exec_r6_test_fixture *fixture)
 {
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&fixture->lock, flags);
-	fixture->rq->control.observed_allowed_mask &=
-		~BIT_ULL(fixture->current_slot);
-	fixture->stop_request_seq++;
+	sched_exec_r6_test_revoke_current_locked(fixture);
 	raw_spin_unlock_irqrestore(&fixture->lock, flags);
 }
 
 static bool
-sched_exec_r6_test_observe_current(struct sched_exec_r6_test_fixture *fixture,
-				   bool still_valid)
+sched_exec_r6_test_observe_current_locked(struct sched_exec_r6_test_fixture *fixture,
+					  bool still_valid)
 {
-	unsigned long flags;
 	bool stopped = false;
 
-	raw_spin_lock_irqsave(&fixture->lock, flags);
 	if (fixture->stop_observed_seq != fixture->stop_request_seq) {
 		fixture->stop_observed_seq = fixture->stop_request_seq;
 		if (!still_valid) {
@@ -822,9 +896,51 @@ sched_exec_r6_test_observe_current(struct sched_exec_r6_test_fixture *fixture,
 			stopped = true;
 		}
 	}
+
+	return stopped;
+}
+
+static bool
+sched_exec_r6_test_observe_current(struct sched_exec_r6_test_fixture *fixture,
+				   bool still_valid)
+{
+	unsigned long flags;
+	bool stopped;
+
+	raw_spin_lock_irqsave(&fixture->lock, flags);
+	stopped = sched_exec_r6_test_observe_current_locked(fixture,
+							    still_valid);
 	raw_spin_unlock_irqrestore(&fixture->lock, flags);
 
 	return stopped;
+}
+
+static void
+sched_exec_r6_test_offline_hide_locked(struct sched_exec_r6_test_fixture *fixture)
+{
+	fixture->rq->control.accepting = false;
+	fixture->visible = false;
+	cpumask_clear_cpu(fixture->rq->control.cpu,
+			  &fixture->descriptor.allowed_cpus);
+}
+
+static void
+sched_exec_r6_test_offline_drain(struct sched_exec_r6_test_fixture *fixture)
+{
+	unsigned int slot;
+
+	RCU_INIT_POINTER(fixture->published, NULL);
+	synchronize_rcu();
+	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++)
+		fixture->rq->slots[slot].contributors = 0;
+	fixture->task.contributing = false;
+	fixture->readers = 0;
+	fixture->refs = 0;
+	fixture->source_contribution = false;
+	fixture->destination_contribution = false;
+	fixture->current_slot = SCHED_EXEC_R6_TEST_NO_SLOT;
+	fixture->rq->control.current_slot = SCHED_EXEC_R6_TEST_NO_SLOT;
+	refcount_set(&fixture->descriptor.refs, 0);
 }
 
 static bool
@@ -1353,15 +1469,11 @@ sched_exec_r6_test_offline_case(struct kunit *test,
 
 	fixture->task.contributing = true;
 	fixture->rq->slots[slot].contributors = 1;
-	fixture->rq->control.accepting = false;
-	fixture->visible = false;
+	sched_exec_r6_test_offline_hide_locked(fixture);
 	invisible_before_drain =
 		!fixture->rq->control.accepting && !fixture->visible &&
 		fixture->rq->slots[slot].contributors == 1;
-	cpumask_clear_cpu(fixture->rq->control.cpu,
-			  &fixture->descriptor.allowed_cpus);
-	fixture->rq->slots[slot].contributors = 0;
-	fixture->task.contributing = false;
+	sched_exec_r6_test_offline_drain(fixture);
 	KUNIT_EXPECT_TRUE(test, invisible_before_drain);
 	KUNIT_EXPECT_EQ(test, fixture->rq->slots[slot].contributors, 0U);
 }
@@ -1766,6 +1878,1834 @@ static struct kunit_suite sched_exec_r6_correctness_test_suite = {
 };
 
 kunit_test_suite(sched_exec_r6_correctness_test_suite);
+
+#ifdef CONFIG_SCHED_EXEC_LEASE_R6_MEASURE_KUNIT_TEST
+/*
+ * P5A-R6 E4 disposable local-quantum measurement suite.
+ *
+ * This suite remains synthetic and same-translation-unit. It deliberately
+ * measures the E3 helpers above instead of substituting cheaper operations.
+ * Ordinary EEVDF selection is baseline work outside every interval below.
+ */
+#define SCHED_EXEC_R6_MEASURE_WARMUP_PAIRS	256
+#define SCHED_EXEC_R6_MEASURE_PAIRS		10000
+#define SCHED_EXEC_R6_MEASURE_BASE_SLICE_NS	700000ULL
+#define SCHED_EXEC_R6_MEASURE_AVAIL_P99_NS	10000000ULL
+#define SCHED_EXEC_R6_MEASURE_AVAIL_MAX_NS	100000000ULL
+#define SCHED_EXEC_R6_MEASURE_AXES_LEN		192
+#define SCHED_EXEC_R6_MEASURE_BALLAST_WORDS	8192
+
+enum sched_exec_r6_measure_gate {
+	SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+	SCHED_EXEC_R6_MEASURE_OFFLINE_GATE,
+};
+
+struct sched_exec_r6_measure_stats {
+	u64 minimum;
+	u64 p50;
+	u64 p95;
+	u64 p99;
+	u64 p999;
+	u64 maximum;
+};
+
+struct sched_exec_r6_measure_arrays {
+	u64 *control;
+	u64 *treatment;
+	u64 *additional;
+	u64 *availability;
+};
+
+struct sched_exec_r6_measure_sample {
+	u64 elapsed_ns;
+	u64 availability_ns;
+	u32 logical_operations;
+	u32 preempt_depth;
+	int cpu;
+	bool irqs_disabled;
+	bool cpu_migration;
+	bool clock_error;
+	bool state_valid;
+};
+
+struct sched_exec_r6_measure_cell;
+
+struct sched_exec_r6_measure_cell {
+	const char *family;
+	char axes[SCHED_EXEC_R6_MEASURE_AXES_LEN];
+	void *fixture;
+	void (*prepare)(struct sched_exec_r6_measure_cell *cell,
+			bool treatment);
+	struct sched_exec_r6_measure_sample
+		(*sample)(struct sched_exec_r6_measure_cell *cell,
+			  bool treatment);
+	bool (*preflight)(struct sched_exec_r6_measure_cell *cell);
+	enum sched_exec_r6_measure_gate gate;
+	u32 expected_operations;
+	bool availability_required;
+	bool state_initialized;
+	bool control_irqs_disabled;
+	bool treatment_irqs_disabled;
+	u32 control_preempt_depth;
+	u32 treatment_preempt_depth;
+	int measurement_cpu;
+	u32 cpu_migrations;
+	u32 state_errors;
+	u32 harness_errors;
+};
+
+struct sched_exec_r6_measure_fixture {
+	struct sched_exec_r6_test_fixture	core;
+	struct sched_exec_r6_test_descriptor	alternate;
+	u64					*ballast;
+	u64					allowed_mask;
+	u64					new_mask;
+	u64					ballast_checksum;
+	s64					expected_weighted_vruntime;
+	u64					expected_weight;
+	u64					expected_deadline;
+	u32					active_slots;
+	u32					publication_burst;
+	u32					inner_tasks;
+	u32					cgroup_depth;
+	u32					placement;
+	u32					outcome;
+	u32					ownership;
+	u32					expected_visits;
+	u32					expected_candidate_visits;
+	u16					slot;
+	u16					expected_slot;
+	bool					expected_valid;
+	bool					observation_valid;
+};
+
+static const u32 sched_exec_r6_measure_active_slots[] = { 0, 1, 8, 32, 64 };
+static const char * const sched_exec_r6_measure_mask_names[] = {
+	"empty",
+	"singleton-low",
+	"singleton-high",
+	"sparse-quartile",
+	"alternating-even",
+	"alternating-odd",
+	"contiguous-low-32",
+	"contiguous-high-32",
+	"all-64",
+};
+
+static u64 sched_exec_r6_measure_mask(unsigned int pattern)
+{
+	switch (pattern) {
+	case 0:
+		return 0;
+	case 1:
+		return BIT_ULL(0);
+	case 2:
+		return BIT_ULL(63);
+	case 3:
+		return BIT_ULL(0) | BIT_ULL(16) |
+		       BIT_ULL(32) | BIT_ULL(48);
+	case 4:
+		return 0x5555555555555555ULL;
+	case 5:
+		return 0xaaaaaaaaaaaaaaaaULL;
+	case 6:
+		return GENMASK_ULL(31, 0);
+	case 7:
+		return GENMASK_ULL(63, 32);
+	default:
+		return U64_MAX;
+	}
+}
+
+static void sched_exec_r6_measure_kvfree(void *data)
+{
+	kvfree(data);
+}
+
+static u64 *sched_exec_r6_measure_alloc_samples(struct kunit *test)
+{
+	u64 *samples;
+
+	samples = kvmalloc_array(SCHED_EXEC_R6_MEASURE_PAIRS,
+				 sizeof(*samples), GFP_KERNEL);
+	if (!samples)
+		return NULL;
+	if (kunit_add_action_or_reset(test, sched_exec_r6_measure_kvfree,
+				      samples))
+		return NULL;
+
+	return samples;
+}
+
+static int
+sched_exec_r6_measure_arrays_init(struct kunit *test,
+				  struct sched_exec_r6_measure_arrays *arrays)
+{
+	arrays->control = sched_exec_r6_measure_alloc_samples(test);
+	arrays->treatment = sched_exec_r6_measure_alloc_samples(test);
+	arrays->additional = sched_exec_r6_measure_alloc_samples(test);
+	arrays->availability = sched_exec_r6_measure_alloc_samples(test);
+
+	return arrays->control && arrays->treatment && arrays->additional &&
+	       arrays->availability ? 0 : -ENOMEM;
+}
+
+static int sched_exec_r6_measure_u64_cmp(const void *left,
+					 const void *right)
+{
+	const u64 *a = left;
+	const u64 *b = right;
+
+	return *a < *b ? -1 : *a > *b;
+}
+
+static u64
+sched_exec_r6_measure_nearest_rank(const u64 *samples,
+				   unsigned int numerator,
+				   unsigned int denominator)
+{
+	unsigned int rank;
+
+	rank = DIV_ROUND_UP(SCHED_EXEC_R6_MEASURE_PAIRS * numerator,
+			    denominator);
+	return samples[rank - 1];
+}
+
+static struct sched_exec_r6_measure_stats
+sched_exec_r6_measure_collect(u64 *samples)
+{
+	struct sched_exec_r6_measure_stats stats;
+
+	sort(samples, SCHED_EXEC_R6_MEASURE_PAIRS, sizeof(*samples),
+	     sched_exec_r6_measure_u64_cmp, NULL);
+	stats.minimum = samples[0];
+	stats.p50 = sched_exec_r6_measure_nearest_rank(samples, 50, 100);
+	stats.p95 = sched_exec_r6_measure_nearest_rank(samples, 95, 100);
+	stats.p99 = sched_exec_r6_measure_nearest_rank(samples, 99, 100);
+	stats.p999 = sched_exec_r6_measure_nearest_rank(samples, 999, 1000);
+	stats.maximum = samples[SCHED_EXEC_R6_MEASURE_PAIRS - 1];
+
+	return stats;
+}
+
+static void
+sched_exec_r6_measure_additional(struct sched_exec_r6_measure_arrays *arrays)
+{
+	unsigned int i;
+
+	for (i = 0; i < SCHED_EXEC_R6_MEASURE_PAIRS; i++)
+		arrays->additional[i] =
+			arrays->treatment[i] > arrays->control[i] ?
+			arrays->treatment[i] - arrays->control[i] : 0;
+}
+
+static bool
+sched_exec_r6_measure_local_rejected(const struct sched_exec_r6_measure_stats *additional,
+				     enum sched_exec_r6_measure_gate gate)
+{
+	u64 p99_limit = gate == SCHED_EXEC_R6_MEASURE_OFFLINE_GATE ?
+		25000 : 5000;
+	u64 p999_limit = gate == SCHED_EXEC_R6_MEASURE_OFFLINE_GATE ?
+		40000 : 25000;
+
+	return additional->p99 > p99_limit ||
+	       additional->p999 > p999_limit ||
+	       additional->maximum > 50000 ||
+	       additional->maximum >= SCHED_EXEC_R6_MEASURE_BASE_SLICE_NS;
+}
+
+static bool
+sched_exec_r6_measure_availability_rejected(const struct sched_exec_r6_measure_stats *availability)
+{
+	return availability->p99 > SCHED_EXEC_R6_MEASURE_AVAIL_P99_NS ||
+	       availability->maximum > SCHED_EXEC_R6_MEASURE_AVAIL_MAX_NS;
+}
+
+static void
+sched_exec_r6_measure_raw_rows(const struct sched_exec_r6_measure_cell *cell,
+			       const struct sched_exec_r6_measure_arrays *arrays)
+{
+	unsigned int i;
+
+	for (i = 0; i < SCHED_EXEC_R6_MEASURE_PAIRS; i++)
+		pr_info("R6_E4_RAW family=%s %s pair=%u control_ns=%llu treatment_ns=%llu additional_ns=%llu availability_ns=%llu\n",
+			cell->family, cell->axes, i,
+			(unsigned long long)arrays->control[i],
+			(unsigned long long)arrays->treatment[i],
+			(unsigned long long)arrays->additional[i],
+			(unsigned long long)arrays->availability[i]);
+}
+
+static void
+sched_exec_r6_measure_pair(struct sched_exec_r6_measure_cell *cell,
+			   unsigned int index,
+			   struct sched_exec_r6_measure_arrays *arrays,
+			   bool record)
+{
+	struct sched_exec_r6_measure_sample control = {};
+	struct sched_exec_r6_measure_sample treatment = {};
+
+	if (index & 1) {
+		cell->prepare(cell, true);
+		treatment = cell->sample(cell, true);
+		cell->prepare(cell, false);
+		control = cell->sample(cell, false);
+	} else {
+		cell->prepare(cell, false);
+		control = cell->sample(cell, false);
+		cell->prepare(cell, true);
+		treatment = cell->sample(cell, true);
+	}
+	control.cpu_migration = control.cpu != cell->measurement_cpu;
+	treatment.cpu_migration = treatment.cpu != cell->measurement_cpu;
+
+	if (control.clock_error || treatment.clock_error ||
+	    control.cpu_migration || treatment.cpu_migration ||
+	    !control.state_valid || !treatment.state_valid ||
+	    control.logical_operations ||
+	    treatment.logical_operations != cell->expected_operations ||
+	    (cell->availability_required && !treatment.availability_ns) ||
+	    (!cell->availability_required && treatment.availability_ns))
+		cell->harness_errors++;
+	if (control.cpu_migration || treatment.cpu_migration)
+		cell->cpu_migrations++;
+	if (!cell->state_initialized) {
+		cell->control_irqs_disabled = control.irqs_disabled;
+		cell->treatment_irqs_disabled = treatment.irqs_disabled;
+		cell->control_preempt_depth = control.preempt_depth;
+		cell->treatment_preempt_depth = treatment.preempt_depth;
+		cell->state_initialized = true;
+	} else if (cell->control_irqs_disabled != control.irqs_disabled ||
+		   cell->treatment_irqs_disabled != treatment.irqs_disabled ||
+		   cell->control_preempt_depth != control.preempt_depth ||
+		   cell->treatment_preempt_depth != treatment.preempt_depth) {
+		cell->state_errors++;
+		cell->harness_errors++;
+	}
+	if (!record)
+		return;
+
+	arrays->control[index] = control.elapsed_ns;
+	arrays->treatment[index] = treatment.elapsed_ns;
+	arrays->availability[index] = treatment.availability_ns;
+}
+
+static bool
+sched_exec_r6_measure_run(struct kunit *test,
+			  struct sched_exec_r6_measure_cell *cell,
+			  struct sched_exec_r6_measure_arrays *arrays)
+{
+	struct sched_exec_r6_measure_stats control;
+	struct sched_exec_r6_measure_stats treatment;
+	struct sched_exec_r6_measure_stats additional;
+	struct sched_exec_r6_measure_stats availability;
+	bool local_rejected, availability_rejected;
+	unsigned int i;
+
+	cell->harness_errors = 0;
+	cell->state_initialized = false;
+	cell->cpu_migrations = 0;
+	cell->state_errors = 0;
+	if (!cell->preflight(cell))
+		cell->harness_errors++;
+
+	migrate_disable();
+	cell->measurement_cpu = smp_processor_id();
+	for (i = 0; i < SCHED_EXEC_R6_MEASURE_WARMUP_PAIRS; i++)
+		sched_exec_r6_measure_pair(cell, i, arrays, false);
+	for (i = 0; i < SCHED_EXEC_R6_MEASURE_PAIRS; i++) {
+		sched_exec_r6_measure_pair(cell, i, arrays, true);
+		if (!(i & 255))
+			cond_resched();
+	}
+	if (smp_processor_id() != cell->measurement_cpu) {
+		cell->cpu_migrations++;
+		cell->harness_errors++;
+	}
+	migrate_enable();
+	cell->prepare(cell, false);
+
+	sched_exec_r6_measure_additional(arrays);
+	sched_exec_r6_measure_raw_rows(cell, arrays);
+	control = sched_exec_r6_measure_collect(arrays->control);
+	treatment = sched_exec_r6_measure_collect(arrays->treatment);
+	additional = sched_exec_r6_measure_collect(arrays->additional);
+	availability = sched_exec_r6_measure_collect(arrays->availability);
+	local_rejected =
+		sched_exec_r6_measure_local_rejected(&additional, cell->gate);
+	availability_rejected = cell->availability_required &&
+		sched_exec_r6_measure_availability_rejected(&availability);
+
+	kunit_info(test,
+		   "R6_E4_RESULT family=%s %s samples=%u warmups=%u operations=%u measurement_cpu=%d cpu_migrations=%u control_irqs_disabled=%u treatment_irqs_disabled=%u control_preempt_depth=%u treatment_preempt_depth=%u state_errors=%u control_min=%llu control_p50=%llu control_p95=%llu control_p99=%llu control_p999=%llu control_max=%llu treatment_min=%llu treatment_p50=%llu treatment_p95=%llu treatment_p99=%llu treatment_p999=%llu treatment_max=%llu additional_min=%llu additional_p50=%llu additional_p95=%llu additional_p99=%llu additional_p999=%llu additional_max=%llu availability_min=%llu availability_p50=%llu availability_p95=%llu availability_p99=%llu availability_p999=%llu availability_max=%llu local_gate=%s availability_gate=%s harness_errors=%u",
+		   cell->family, cell->axes, SCHED_EXEC_R6_MEASURE_PAIRS,
+		   SCHED_EXEC_R6_MEASURE_WARMUP_PAIRS,
+		   cell->expected_operations, cell->measurement_cpu,
+		   cell->cpu_migrations, cell->control_irqs_disabled,
+		   cell->treatment_irqs_disabled,
+		   cell->control_preempt_depth,
+		   cell->treatment_preempt_depth, cell->state_errors,
+		   (unsigned long long)control.minimum,
+		   (unsigned long long)control.p50,
+		   (unsigned long long)control.p95,
+		   (unsigned long long)control.p99,
+		   (unsigned long long)control.p999,
+		   (unsigned long long)control.maximum,
+		   (unsigned long long)treatment.minimum,
+		   (unsigned long long)treatment.p50,
+		   (unsigned long long)treatment.p95,
+		   (unsigned long long)treatment.p99,
+		   (unsigned long long)treatment.p999,
+		   (unsigned long long)treatment.maximum,
+		   (unsigned long long)additional.minimum,
+		   (unsigned long long)additional.p50,
+		   (unsigned long long)additional.p95,
+		   (unsigned long long)additional.p99,
+		   (unsigned long long)additional.p999,
+		   (unsigned long long)additional.maximum,
+		   (unsigned long long)availability.minimum,
+		   (unsigned long long)availability.p50,
+		   (unsigned long long)availability.p95,
+		   (unsigned long long)availability.p99,
+		   (unsigned long long)availability.p999,
+		   (unsigned long long)availability.maximum,
+		   local_rejected ? "reject" : "pass",
+		   !cell->availability_required ? "na" :
+		   availability_rejected ? "reject" : "pass",
+		   cell->harness_errors);
+	KUNIT_EXPECT_EQ(test, cell->harness_errors, 0U);
+
+	return local_rejected || availability_rejected;
+}
+
+static int
+sched_exec_r6_measure_fixture_setup(struct kunit *test,
+				    struct sched_exec_r6_measure_fixture *fixture)
+{
+	size_t rq_size = sizeof(*fixture->core.rq);
+	size_t ballast_words = SCHED_EXEC_R6_MEASURE_BALLAST_WORDS;
+	size_t item_size = sizeof(*fixture->ballast);
+	size_t ballast_size = ballast_words * item_size;
+
+	fixture->core.rq = kunit_kzalloc(test, rq_size, GFP_KERNEL);
+	if (!fixture->core.rq)
+		return -ENOMEM;
+	fixture->ballast = kunit_kzalloc(test, ballast_size, GFP_KERNEL);
+	if (!fixture->ballast)
+		return -ENOMEM;
+	raw_spin_lock_init(&fixture->core.lock);
+	sched_exec_r6_test_reset_fixture(&fixture->core);
+	fixture->alternate = fixture->core.descriptor;
+	fixture->alternate.generation++;
+
+	return 0;
+}
+
+static struct sched_exec_r6_measure_fixture *
+sched_exec_r6_measure_fixture_alloc(struct kunit *test)
+{
+	struct sched_exec_r6_measure_fixture *fixture;
+
+	fixture = kunit_kzalloc(test, sizeof(*fixture), GFP_KERNEL);
+	if (!fixture)
+		return NULL;
+	if (sched_exec_r6_measure_fixture_setup(test, fixture))
+		return NULL;
+
+	return fixture;
+}
+
+static void
+sched_exec_r6_measure_configure_tree(struct sched_exec_r6_measure_fixture *fixture,
+				     u32 active_slots)
+{
+	unsigned int slot;
+
+	sched_exec_r6_test_reset_fixture(&fixture->core);
+	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++) {
+		bool active = slot < active_slots;
+
+		sched_exec_r6_test_set_leaf(&fixture->core, slot, active, active,
+					    slot * 3, slot + 1);
+	}
+	fixture->active_slots = active_slots;
+}
+
+static void
+sched_exec_r6_measure_touch_ballast(struct sched_exec_r6_measure_fixture *fixture,
+				    u32 words, u32 depth)
+{
+	u64 checksum = 0;
+	u32 i;
+
+	words = min_t(u32, words, SCHED_EXEC_R6_MEASURE_BALLAST_WORDS);
+	for (i = 0; i < words; i += 8) {
+		fixture->ballast[i] += i + depth + 1;
+		checksum ^= fixture->ballast[i];
+	}
+	for (i = 0; i < depth; i++) {
+		u32 index = (words + i) %
+			SCHED_EXEC_R6_MEASURE_BALLAST_WORDS;
+
+		checksum ^= fixture->ballast[index];
+	}
+	fixture->ballast_checksum = checksum;
+	barrier();
+}
+
+static void
+sched_exec_r6_measure_lock_begin(struct sched_exec_r6_measure_fixture *fixture,
+				 struct sched_exec_r6_measure_sample *sample,
+				 unsigned long *flags, u64 *start)
+{
+	raw_spin_lock_irqsave(&fixture->core.lock, *flags);
+	barrier();
+	*start = local_clock();
+	barrier();
+	sample->cpu = raw_smp_processor_id();
+	sample->irqs_disabled = irqs_disabled();
+	sample->preempt_depth = preempt_count();
+}
+
+static void
+sched_exec_r6_measure_lock_end(struct sched_exec_r6_measure_fixture *fixture,
+			       struct sched_exec_r6_measure_sample *sample,
+			       unsigned long flags, u64 start)
+{
+	u64 end;
+
+	barrier();
+	end = local_clock();
+	barrier();
+	sample->clock_error = end < start;
+	sample->elapsed_ns = sample->clock_error ? 0 : end - start;
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+}
+
+static u32
+sched_exec_r6_measure_publish_locked(struct sched_exec_r6_measure_fixture *fixture)
+{
+	rcu_assign_pointer(fixture->core.published, &fixture->core.descriptor);
+	fixture->core.rq->control.observed_generation =
+		fixture->core.descriptor.generation;
+	fixture->core.rq->control.observed_allowed_mask =
+		fixture->core.descriptor.allowed_mask;
+	fixture->core.rq->control.descriptor_digest =
+		fixture->core.descriptor.descriptor_digest;
+	fixture->core.rq->control.slot_map_digest =
+		fixture->core.descriptor.slot_map_digest;
+	fixture->core.rq->control.domain_root_digest =
+		fixture->core.descriptor.domain_root_digest;
+
+	return 1;
+}
+
+static void
+sched_exec_r6_measure_publication_prepare(struct sched_exec_r6_measure_cell *cell,
+					  bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	u32 i;
+
+	for (i = 0; i < fixture->publication_burst; i++)
+		rcu_assign_pointer(fixture->core.published,
+				   i & 1 ? &fixture->alternate :
+				   &fixture->core.descriptor);
+	rcu_assign_pointer(fixture->core.published, &fixture->alternate);
+	fixture->core.rq->control.observed_generation =
+		fixture->alternate.generation;
+	fixture->core.rq->control.observed_allowed_mask =
+		fixture->alternate.allowed_mask;
+	fixture->core.rq->control.descriptor_digest =
+		fixture->alternate.descriptor_digest;
+	fixture->core.rq->control.slot_map_digest =
+		fixture->alternate.slot_map_digest;
+	fixture->core.rq->control.domain_root_digest =
+		fixture->alternate.domain_root_digest;
+	sched_exec_r6_measure_touch_ballast(fixture,
+					    fixture->publication_burst, treatment);
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_publication_sample(struct sched_exec_r6_measure_cell *cell,
+					 bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	u64 start;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment)
+		sample.logical_operations =
+			sched_exec_r6_measure_publish_locked(fixture);
+	barrier();
+	sample.state_valid = treatment ?
+		rcu_access_pointer(fixture->core.published) ==
+			&fixture->core.descriptor &&
+		fixture->core.rq->control.observed_generation ==
+			fixture->core.descriptor.generation &&
+		fixture->core.rq->control.observed_allowed_mask ==
+			fixture->core.descriptor.allowed_mask :
+		rcu_access_pointer(fixture->core.published) ==
+			&fixture->alternate;
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_publication_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	unsigned long flags;
+	u32 operations;
+	bool valid;
+
+	sched_exec_r6_measure_publication_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	operations = sched_exec_r6_measure_publish_locked(fixture);
+	valid = operations == 1 &&
+		rcu_access_pointer(fixture->core.published) ==
+			&fixture->core.descriptor &&
+		fixture->core.rq->control.observed_allowed_mask ==
+			fixture->core.descriptor.allowed_mask;
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+
+	return valid;
+}
+
+static void sched_exec_r6_measure_publication_case(struct kunit *test)
+{
+	static const u32 bursts[] = { 1, 64, 4096 };
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "descriptor_publication",
+		.prepare = sched_exec_r6_measure_publication_prepare,
+		.sample = sched_exec_r6_measure_publication_sample,
+		.preflight = sched_exec_r6_measure_publication_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+		.expected_operations = 1,
+	};
+	const u32 *active_values = sched_exec_r6_measure_active_slots;
+	u32 active_index, pattern, burst;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (active_index = 0;
+	     active_index < ARRAY_SIZE(sched_exec_r6_measure_active_slots);
+	     active_index++) {
+		for (pattern = 0;
+		     pattern < ARRAY_SIZE(sched_exec_r6_measure_mask_names);
+		     pattern++) {
+			for (burst = 0; burst < ARRAY_SIZE(bursts); burst++) {
+				u32 active_slots = active_values[active_index];
+
+				sched_exec_r6_measure_configure_tree(fixture,
+								     active_slots);
+				fixture->allowed_mask =
+					sched_exec_r6_measure_mask(pattern);
+				fixture->core.descriptor.allowed_mask =
+					fixture->allowed_mask;
+				fixture->alternate = fixture->core.descriptor;
+				fixture->alternate.generation++;
+				fixture->publication_burst = bursts[burst];
+				snprintf(cell.axes, sizeof(cell.axes),
+					 "active_slots=%u mask=%s publication_burst=%u",
+					 fixture->active_slots,
+					 sched_exec_r6_measure_mask_names[pattern],
+					 fixture->publication_burst);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 135U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=descriptor_publication rows=%u rejected_cells=%u",
+		   rows, rejected);
+}
+
+static const char * const sched_exec_r6_measure_leaf_transitions[] = {
+	"runnable-on",
+	"runnable-off",
+	"deadline-advance",
+	"current-settlement",
+};
+
+static void
+sched_exec_r6_measure_leaf_prepare(struct sched_exec_r6_measure_cell *cell,
+				   bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_slot_state *leaf =
+		&fixture->core.rq->slots[fixture->slot];
+
+	switch (fixture->outcome) {
+	case 0:
+		leaf->runnable = false;
+		leaf->state = false;
+		leaf->service_vruntime = 10;
+		leaf->allowed_vruntime = 20;
+		break;
+	case 1:
+		leaf->runnable = true;
+		leaf->state = true;
+		leaf->service_vruntime = 10;
+		leaf->allowed_vruntime = 20;
+		break;
+	case 2:
+		leaf->runnable = true;
+		leaf->state = true;
+		leaf->service_vruntime = 10;
+		leaf->allowed_vruntime = 20;
+		break;
+	default:
+		leaf->runnable = true;
+		leaf->state = true;
+		leaf->service_vruntime = 10;
+		leaf->allowed_vruntime = 20;
+		break;
+	}
+	sched_exec_r6_test_update_leaf(&fixture->core, fixture->slot);
+	(void)treatment;
+}
+
+static u32
+sched_exec_r6_measure_leaf_locked(struct sched_exec_r6_measure_fixture *fixture)
+{
+	struct sched_exec_r6_slot_state *leaf =
+		&fixture->core.rq->slots[fixture->slot];
+	u32 ancestors;
+
+	switch (fixture->outcome) {
+	case 0:
+		leaf->runnable = true;
+		leaf->state = true;
+		break;
+	case 1:
+		leaf->runnable = false;
+		leaf->state = false;
+		break;
+	case 2:
+		leaf->allowed_vruntime++;
+		break;
+	default:
+		leaf->service_vruntime++;
+		break;
+	}
+	ancestors = sched_exec_r6_test_update_leaf(&fixture->core,
+						   fixture->slot);
+
+	return ancestors + 1;
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_leaf_sample(struct sched_exec_r6_measure_cell *cell,
+				  bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	u64 start;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment)
+		sample.logical_operations =
+			sched_exec_r6_measure_leaf_locked(fixture);
+	sample.state_valid = !treatment ||
+		sample.logical_operations == 7;
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_leaf_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	unsigned long flags;
+	u32 operations;
+
+	sched_exec_r6_measure_leaf_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	operations = sched_exec_r6_measure_leaf_locked(fixture);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+
+	return operations == 7 &&
+	       fixture->core.rq->top[0].summary_version ==
+		       (u32)fixture->core.rq->slots[fixture->slot].slot_generation;
+}
+
+static void sched_exec_r6_measure_leaf_case(struct kunit *test)
+{
+	static const u32 active_slots[] = { 1, 8, 32, 64 };
+	static const u16 slots[] = { 0, 1, 31, 62, 63 };
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "leaf_six_ancestors",
+		.prepare = sched_exec_r6_measure_leaf_prepare,
+		.sample = sched_exec_r6_measure_leaf_sample,
+		.preflight = sched_exec_r6_measure_leaf_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+		.expected_operations = 7,
+	};
+	const char * const *transition_names =
+		sched_exec_r6_measure_leaf_transitions;
+	u32 active, slot, transition;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (active = 0; active < ARRAY_SIZE(active_slots); active++) {
+		for (slot = 0; slot < ARRAY_SIZE(slots); slot++) {
+			for (transition = 0;
+			     transition <
+				ARRAY_SIZE(sched_exec_r6_measure_leaf_transitions);
+			     transition++) {
+				const char *transition_name =
+					transition_names[transition];
+
+				sched_exec_r6_measure_configure_tree(fixture,
+								     active_slots[active]);
+				fixture->slot = slots[slot];
+				fixture->outcome = transition;
+				snprintf(cell.axes, sizeof(cell.axes),
+					 "active_slots=%u slot=%u transition=%s",
+					 fixture->active_slots, fixture->slot,
+					 transition_name);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 80U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=leaf_six_ancestors rows=%u rejected_cells=%u",
+		   rows, rejected);
+}
+
+static void
+sched_exec_r6_measure_read_prepare(struct sched_exec_r6_measure_cell *cell,
+				   bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+
+	sched_exec_r6_measure_touch_ballast(fixture, fixture->active_slots * 8,
+					    treatment);
+}
+
+static bool
+sched_exec_r6_measure_aggregate_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_test_aggregate actual;
+	struct sched_exec_r6_test_aggregate oracle;
+	u64 mask = fixture->allowed_mask;
+
+	actual = sched_exec_r6_test_aggregate(core, mask);
+	oracle = sched_exec_r6_test_oracle_aggregate(core, mask);
+	fixture->expected_weight = oracle.weight;
+	fixture->expected_weighted_vruntime = oracle.weighted_vruntime;
+	fixture->expected_visits = actual.visits;
+	cell->expected_operations = actual.visits;
+
+	return actual.visits <= SCHED_EXEC_R6_TOP_NODE_COUNT &&
+	       actual.weight == oracle.weight &&
+	       actual.weighted_vruntime == oracle.weighted_vruntime;
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_aggregate_sample(struct sched_exec_r6_measure_cell *cell,
+				       bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_measure_sample sample = {};
+	struct sched_exec_r6_test_aggregate aggregate = {};
+	unsigned long flags;
+	u64 start;
+	u64 mask = fixture->allowed_mask;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		aggregate = sched_exec_r6_test_aggregate(core, mask);
+		sample.logical_operations = aggregate.visits;
+	}
+	sample.state_valid = !treatment ||
+		(aggregate.visits == fixture->expected_visits &&
+		 aggregate.weight == fixture->expected_weight &&
+		 aggregate.weighted_vruntime ==
+			fixture->expected_weighted_vruntime);
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_candidate_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_test_pick actual;
+	struct sched_exec_r6_test_pick oracle;
+	u64 mask = fixture->allowed_mask;
+
+	actual = sched_exec_r6_test_pick_domain(core, mask);
+	oracle = sched_exec_r6_test_oracle_pick(core, mask);
+	fixture->expected_slot = oracle.slot;
+	fixture->expected_deadline = oracle.deadline;
+	fixture->expected_candidate_visits = actual.visits;
+	cell->expected_operations = actual.visits;
+
+	return actual.visits <= SCHED_EXEC_R6_TOP_NODE_COUNT &&
+	       actual.slot == oracle.slot &&
+	       actual.deadline == oracle.deadline &&
+	       (actual.slot == SCHED_EXEC_R6_TEST_NO_SLOT ||
+		(fixture->allowed_mask & BIT_ULL(actual.slot) &&
+		 fixture->core.rq->slots[actual.slot].state));
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_candidate_sample(struct sched_exec_r6_measure_cell *cell,
+				       bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_measure_sample sample = {};
+	struct sched_exec_r6_test_pick pick = {
+		.slot = SCHED_EXEC_R6_TEST_NO_SLOT,
+		.deadline = U64_MAX,
+	};
+	unsigned long flags;
+	u64 start;
+	u64 mask = fixture->allowed_mask;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		pick = sched_exec_r6_test_pick_domain(core, mask);
+		sample.logical_operations = pick.visits;
+	}
+	sample.state_valid = !treatment ||
+		(pick.visits == fixture->expected_candidate_visits &&
+		 pick.slot == fixture->expected_slot &&
+		 pick.deadline == fixture->expected_deadline);
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_complete_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	bool aggregate_valid, candidate_valid;
+
+	aggregate_valid = sched_exec_r6_measure_aggregate_preflight(cell);
+	candidate_valid = sched_exec_r6_measure_candidate_preflight(cell);
+	cell->expected_operations = fixture->expected_visits +
+				    fixture->expected_candidate_visits;
+
+	return aggregate_valid && candidate_valid &&
+	       cell->expected_operations <= SCHED_EXEC_R6_TOP_NODE_COUNT * 2;
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_complete_sample(struct sched_exec_r6_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_measure_sample sample = {};
+	struct sched_exec_r6_test_aggregate aggregate = {};
+	struct sched_exec_r6_test_pick pick = {
+		.slot = SCHED_EXEC_R6_TEST_NO_SLOT,
+		.deadline = U64_MAX,
+	};
+	unsigned long flags;
+	u64 start;
+	u64 mask = fixture->allowed_mask;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		aggregate = sched_exec_r6_test_aggregate(core, mask);
+		pick = sched_exec_r6_test_pick_domain(core, mask);
+		sample.logical_operations = aggregate.visits + pick.visits;
+	}
+	sample.state_valid = !treatment ||
+		(aggregate.visits == fixture->expected_visits &&
+		 aggregate.weight == fixture->expected_weight &&
+		 aggregate.weighted_vruntime ==
+			fixture->expected_weighted_vruntime &&
+		 pick.visits == fixture->expected_candidate_visits &&
+		 pick.slot == fixture->expected_slot &&
+		 pick.deadline == fixture->expected_deadline);
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+enum sched_exec_r6_measure_read_family {
+	SCHED_EXEC_R6_MEASURE_AGGREGATE,
+	SCHED_EXEC_R6_MEASURE_CANDIDATE,
+	SCHED_EXEC_R6_MEASURE_COMPLETE,
+};
+
+static void
+sched_exec_r6_measure_read_family(struct kunit *test,
+				  enum sched_exec_r6_measure_read_family family)
+{
+	static const char * const current_names[] = { "none", "0", "31", "63" };
+	static const u16 current_slots[] = {
+		SCHED_EXEC_R6_TEST_NO_SLOT, 0, 31, 63
+	};
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.prepare = sched_exec_r6_measure_read_prepare,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+	};
+	const u32 *active_values = sched_exec_r6_measure_active_slots;
+	const char * const *mask_names = sched_exec_r6_measure_mask_names;
+	u32 active, pattern, current_index;
+	u32 rows = 0, rejected = 0;
+	u32 current_count = family == SCHED_EXEC_R6_MEASURE_CANDIDATE ?
+		ARRAY_SIZE(current_slots) : 1;
+	int ret;
+
+	switch (family) {
+	case SCHED_EXEC_R6_MEASURE_AGGREGATE:
+		cell.family = "aggregate_127";
+		cell.sample = sched_exec_r6_measure_aggregate_sample;
+		cell.preflight = sched_exec_r6_measure_aggregate_preflight;
+		break;
+	case SCHED_EXEC_R6_MEASURE_CANDIDATE:
+		cell.family = "candidate_127";
+		cell.sample = sched_exec_r6_measure_candidate_sample;
+		cell.preflight = sched_exec_r6_measure_candidate_preflight;
+		break;
+	default:
+		cell.family = "complete_query_254";
+		cell.sample = sched_exec_r6_measure_complete_sample;
+		cell.preflight = sched_exec_r6_measure_complete_preflight;
+		break;
+	}
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (active = 0;
+	     active < ARRAY_SIZE(sched_exec_r6_measure_active_slots);
+	     active++) {
+		for (pattern = 0;
+		     pattern < ARRAY_SIZE(sched_exec_r6_measure_mask_names);
+		     pattern++) {
+			for (current_index = 0;
+			     current_index < current_count; current_index++) {
+				sched_exec_r6_measure_configure_tree(fixture,
+								     active_values[active]);
+				fixture->allowed_mask =
+					sched_exec_r6_measure_mask(pattern);
+				fixture->core.current_slot =
+					current_slots[current_index];
+				fixture->core.rq->control.current_slot =
+					current_slots[current_index];
+				if (family == SCHED_EXEC_R6_MEASURE_CANDIDATE)
+					snprintf(cell.axes, sizeof(cell.axes),
+						 "active_slots=%u mask=%s current_slot=%s",
+						 fixture->active_slots,
+						 mask_names[pattern],
+						 current_names[current_index]);
+				else
+					snprintf(cell.axes, sizeof(cell.axes),
+						 "active_slots=%u mask=%s",
+						 fixture->active_slots,
+						 mask_names[pattern]);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows,
+			family == SCHED_EXEC_R6_MEASURE_CANDIDATE ? 180U : 45U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=%s rows=%u rejected_cells=%u eevdf_inside_interval=0",
+		   cell.family, rows, rejected);
+}
+
+static void sched_exec_r6_measure_aggregate_case(struct kunit *test)
+{
+	sched_exec_r6_measure_read_family(test, SCHED_EXEC_R6_MEASURE_AGGREGATE);
+}
+
+static void sched_exec_r6_measure_candidate_case(struct kunit *test)
+{
+	sched_exec_r6_measure_read_family(test, SCHED_EXEC_R6_MEASURE_CANDIDATE);
+}
+
+static void sched_exec_r6_measure_complete_case(struct kunit *test)
+{
+	sched_exec_r6_measure_read_family(test, SCHED_EXEC_R6_MEASURE_COMPLETE);
+}
+
+static const char * const sched_exec_r6_measure_placement_names[] = {
+	"low",
+	"high",
+	"alternating",
+	"deterministic-scattered",
+};
+
+static u64
+sched_exec_r6_measure_placed_mask(u32 count, u32 placement)
+{
+	u64 mask = 0;
+	u32 i;
+
+	if (!count)
+		return 0;
+	if (count >= SCHED_EXEC_R6_B_MAX)
+		return U64_MAX;
+
+	switch (placement) {
+	case 0:
+		return GENMASK_ULL(count - 1, 0);
+	case 1:
+		return GENMASK_ULL(63, 64 - count);
+	case 2:
+		for (i = 0; i < count; i++)
+			mask |= BIT_ULL((i * 2 + i / 32) & 63);
+		break;
+	default:
+		for (i = 0; i < count; i++)
+			mask |= BIT_ULL((i * 37) & 63);
+		break;
+	}
+
+	return mask;
+}
+
+static void
+sched_exec_r6_measure_reconcile_prepare(struct sched_exec_r6_measure_cell *cell,
+					bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	unsigned int slot;
+
+	fixture->core.current_vtime = 1000;
+	fixture->core.rq->control.observed_allowed_mask = 0;
+	fixture->core.rq->control.observed_generation = 2;
+	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++) {
+		fixture->core.rq->slots[slot].service_vruntime = slot;
+		fixture->core.oracle[slot].vruntime = slot;
+	}
+	sched_exec_r6_test_init_tree(&fixture->core);
+	sched_exec_r6_measure_touch_ballast(fixture,
+					    fixture->active_slots * 8,
+					    treatment + fixture->placement);
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_reconcile_sample(struct sched_exec_r6_measure_cell *cell,
+				       bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	unsigned int visits = 0;
+	unsigned int changed = 0;
+	unsigned int *counted = &visits;
+	u64 start;
+	u64 new_mask = fixture->new_mask;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		changed = sched_exec_r6_reconcile_locked(core, new_mask, 3, counted);
+		sample.logical_operations = visits + changed * 7;
+	}
+	sample.state_valid = !treatment ||
+		(visits == SCHED_EXEC_R6_B_MAX &&
+		 changed == hweight64(fixture->new_mask) &&
+		 fixture->core.rq->control.observed_allowed_mask ==
+			fixture->new_mask &&
+		 fixture->core.rq->control.observed_generation == 3);
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_reconcile_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	unsigned long flags;
+	unsigned int visits = 0;
+	unsigned int changed;
+	unsigned int slot;
+	bool valid = true;
+
+	sched_exec_r6_measure_reconcile_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	changed = sched_exec_r6_reconcile_locked(core, fixture->new_mask,
+						 3, &visits);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+	cell->expected_operations = visits + changed * 7;
+	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++) {
+		bool newly_allowed = fixture->new_mask & BIT_ULL(slot);
+		u64 expected = newly_allowed ? fixture->core.current_vtime :
+			       slot;
+
+		if (fixture->core.rq->slots[slot].service_vruntime != expected)
+			valid = false;
+	}
+
+	return valid && visits == SCHED_EXEC_R6_B_MAX &&
+	       changed == hweight64(fixture->new_mask);
+}
+
+static void sched_exec_r6_measure_reconcile_case(struct kunit *test)
+{
+	static const u32 newly_allowed[] = { 0, 1, 8, 32, 63, 64 };
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "mask_reconcile_64",
+		.prepare = sched_exec_r6_measure_reconcile_prepare,
+		.sample = sched_exec_r6_measure_reconcile_sample,
+		.preflight = sched_exec_r6_measure_reconcile_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+	};
+	const u32 *active_values = sched_exec_r6_measure_active_slots;
+	const char * const *placement_names =
+		sched_exec_r6_measure_placement_names;
+	u32 newly, active, placement;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (newly = 0; newly < ARRAY_SIZE(newly_allowed); newly++) {
+		for (active = 0;
+		     active < ARRAY_SIZE(sched_exec_r6_measure_active_slots);
+		     active++) {
+			for (placement = 0;
+			     placement <
+				ARRAY_SIZE(sched_exec_r6_measure_placement_names);
+			     placement++) {
+				u32 allowed = newly_allowed[newly];
+
+				sched_exec_r6_measure_configure_tree(fixture,
+								     active_values[active]);
+				fixture->placement = placement;
+				fixture->new_mask =
+					sched_exec_r6_measure_placed_mask(allowed,
+									  placement);
+				snprintf(cell.axes, sizeof(cell.axes),
+					 "newly_allowed=%u active_slots=%u placement=%s",
+					 allowed,
+					 fixture->active_slots,
+					 placement_names[placement]);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 120U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=mask_reconcile_64 rows=%u rejected_cells=%u",
+		   rows, rejected);
+}
+
+static const char * const sched_exec_r6_measure_handoff_outcomes[] = {
+	"valid",
+	"generation-mismatch",
+	"domain-mismatch",
+	"slot-mismatch",
+	"mask-denied",
+	"cpu-denied",
+};
+
+static void
+sched_exec_r6_measure_handoff_prepare(struct sched_exec_r6_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+
+	core->descriptor.generation = 2;
+	core->descriptor.slot_map_digest = SCHED_EXEC_R6_TEST_SLOT_MAP_DIGEST;
+	core->descriptor.domain_root_digest = SCHED_EXEC_R6_TEST_ROOT_DIGEST;
+	core->descriptor.equal_weight_profile = SCHED_EXEC_R6_TEST_PROFILE;
+	core->descriptor.descriptor_digest =
+		SCHED_EXEC_R6_TEST_DESCRIPTOR_DIGEST;
+	core->descriptor.allowed_mask = U64_MAX;
+	core->descriptor.sealed = true;
+	cpumask_clear(&core->descriptor.allowed_cpus);
+	cpumask_set_cpu(core->rq->control.cpu,
+			&core->descriptor.allowed_cpus);
+	rcu_assign_pointer(core->published, &core->descriptor);
+	core->rq->control.initialized = true;
+	core->rq->control.accepting = true;
+	core->task.generation = 2;
+	core->task.domain_id = 23;
+	core->task.slot = 4;
+	fixture->slot = 4;
+	core->rq->slots[4].domain_id = 23;
+	core->rq->slots[4].slot_generation = 2;
+
+	switch (fixture->outcome) {
+	case 1:
+		core->task.generation++;
+		break;
+	case 2:
+		core->task.domain_id++;
+		break;
+	case 3:
+		core->task.slot = 5;
+		core->rq->slots[5].domain_id = 23;
+		core->rq->slots[5].slot_generation = 2;
+		break;
+	case 4:
+		core->descriptor.allowed_mask &= ~BIT_ULL(core->task.slot);
+		break;
+	case 5:
+		cpumask_clear_cpu(core->rq->control.cpu,
+				  &core->descriptor.allowed_cpus);
+		break;
+	default:
+		break;
+	}
+	sched_exec_r6_measure_touch_ballast(fixture, fixture->inner_tasks,
+					    fixture->cgroup_depth + treatment);
+}
+
+static bool
+sched_exec_r6_measure_handoff_locked(struct sched_exec_r6_measure_fixture *fixture,
+				     u32 *checks)
+{
+	bool initialized, accepting, selected_slot_valid, task_valid;
+
+	initialized = fixture->core.rq->control.initialized;
+	accepting = fixture->core.rq->control.accepting;
+	selected_slot_valid = fixture->core.task.slot == fixture->slot;
+	*checks += 3;
+	task_valid = sched_exec_r6_test_task_valid_counted(&fixture->core,
+							   &fixture->core.task,
+							   checks);
+
+	return initialized & accepting & selected_slot_valid & task_valid;
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_handoff_sample(struct sched_exec_r6_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	u32 *ops = &sample.logical_operations;
+	u64 start;
+	bool valid = false;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment)
+		valid = sched_exec_r6_measure_handoff_locked(fixture, ops);
+	sample.state_valid = !treatment || valid == fixture->expected_valid;
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_handoff_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	unsigned long flags;
+	u32 checks = 0;
+	bool valid;
+
+	sched_exec_r6_measure_handoff_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	valid = sched_exec_r6_measure_handoff_locked(fixture, &checks);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+	cell->expected_operations = checks;
+
+	return checks == 15 && valid == fixture->expected_valid;
+}
+
+static void sched_exec_r6_measure_handoff_case(struct kunit *test)
+{
+	static const u32 inner_tasks[] = { 1, 8, 64, 4096 };
+	static const u32 depths[] = { 0, 1, 4, 8 };
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "slot_local_handoff_final_task_check",
+		.prepare = sched_exec_r6_measure_handoff_prepare,
+		.sample = sched_exec_r6_measure_handoff_sample,
+		.preflight = sched_exec_r6_measure_handoff_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+	};
+	const char * const *handoff_names =
+		sched_exec_r6_measure_handoff_outcomes;
+	u32 inner, depth, outcome;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (inner = 0; inner < ARRAY_SIZE(inner_tasks); inner++) {
+		for (depth = 0; depth < ARRAY_SIZE(depths); depth++) {
+			for (outcome = 0;
+			     outcome <
+				ARRAY_SIZE(sched_exec_r6_measure_handoff_outcomes);
+			     outcome++) {
+				const char *outcome_name =
+					handoff_names[outcome];
+
+				sched_exec_r6_measure_configure_tree(fixture, 64);
+				fixture->inner_tasks = inner_tasks[inner];
+				fixture->cgroup_depth = depths[depth];
+				fixture->outcome = outcome;
+				fixture->expected_valid = outcome == 0;
+				snprintf(cell.axes, sizeof(cell.axes),
+					 "inner_tasks=%u cgroup_depth=%u outcome=%s",
+					 fixture->inner_tasks,
+					 fixture->cgroup_depth,
+					 outcome_name);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 96U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=slot_local_handoff_final_task_check rows=%u rejected_cells=%u eevdf_inside_interval=0",
+		   rows, rejected);
+}
+
+static const char * const sched_exec_r6_measure_observation_names[] = {
+	"current-changed",
+	"same-current-revalidated",
+};
+
+static const char * const sched_exec_r6_measure_current_mask_names[] = {
+	"singleton",
+	"alternating",
+	"all-64",
+};
+
+static void
+sched_exec_r6_measure_current_prepare(struct sched_exec_r6_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	u32 i;
+
+	fixture->core.current_slot = fixture->slot;
+	fixture->core.rq->control.current_slot = fixture->slot;
+	fixture->core.rq->control.observed_allowed_mask =
+		fixture->allowed_mask | BIT_ULL(fixture->slot);
+	fixture->core.stop_request_seq = 0;
+	fixture->core.stop_observed_seq = 0;
+	for (i = 0; i < fixture->publication_burst; i++)
+		rcu_assign_pointer(fixture->core.published,
+				   i & 1 ? &fixture->alternate :
+				   &fixture->core.descriptor);
+	rcu_assign_pointer(fixture->core.published, &fixture->core.descriptor);
+	sched_exec_r6_measure_touch_ballast(fixture,
+					    fixture->publication_burst,
+					    treatment);
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_current_sample(struct sched_exec_r6_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	u64 start, observation_end;
+	bool stopped = false;
+	bool revalidated = fixture->observation_valid;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		sched_exec_r6_test_revoke_current_locked(&fixture->core);
+		sample.logical_operations = 2;
+	}
+	sample.state_valid = !treatment ||
+		(fixture->core.stop_request_seq == 1 &&
+		 fixture->core.stop_observed_seq == 0);
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	if (!treatment)
+		return sample;
+
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	if (revalidated)
+		fixture->core.rq->control.observed_allowed_mask |=
+			BIT_ULL(fixture->slot);
+	stopped = sched_exec_r6_test_observe_current_locked(core,
+							    revalidated);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+	observation_end = local_clock();
+	if (observation_end < start) {
+		sample.clock_error = true;
+		sample.availability_ns = 0;
+	} else {
+		sample.availability_ns = observation_end - start;
+	}
+	sample.state_valid &= fixture->core.stop_request_seq == 1 &&
+		fixture->core.stop_observed_seq == 1 &&
+		(stopped != fixture->observation_valid) &&
+		(fixture->observation_valid ?
+		 fixture->core.current_slot == fixture->slot :
+		 fixture->core.current_slot == SCHED_EXEC_R6_TEST_NO_SLOT);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_current_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_test_fixture *core = &fixture->core;
+	unsigned long flags;
+	bool stopped;
+	bool revalidated = fixture->observation_valid;
+
+	sched_exec_r6_measure_current_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	sched_exec_r6_test_revoke_current_locked(&fixture->core);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	if (revalidated)
+		fixture->core.rq->control.observed_allowed_mask |=
+			BIT_ULL(fixture->slot);
+	stopped = sched_exec_r6_test_observe_current_locked(core,
+							    revalidated);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+
+	return fixture->core.stop_request_seq == 1 &&
+	       fixture->core.stop_observed_seq == 1 &&
+	       stopped != fixture->observation_valid;
+}
+
+static void sched_exec_r6_measure_current_case(struct kunit *test)
+{
+	static const u16 current_slots[] = { 0, 31, 63 };
+	static const u32 bursts[] = { 1, 64, 4096 };
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "revoked_current_request_observation",
+		.prepare = sched_exec_r6_measure_current_prepare,
+		.sample = sched_exec_r6_measure_current_sample,
+		.preflight = sched_exec_r6_measure_current_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_ORDINARY_GATE,
+		.expected_operations = 2,
+		.availability_required = true,
+	};
+	const char * const *observation_names =
+		sched_exec_r6_measure_observation_names;
+	const char * const *mask_names =
+		sched_exec_r6_measure_current_mask_names;
+	u32 current_index, outcome, burst, mask;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (current_index = 0;
+	     current_index < ARRAY_SIZE(current_slots); current_index++) {
+		for (outcome = 0;
+		     outcome <
+			ARRAY_SIZE(sched_exec_r6_measure_observation_names);
+		     outcome++) {
+			for (burst = 0; burst < ARRAY_SIZE(bursts); burst++) {
+				for (mask = 0;
+				 mask <
+					ARRAY_SIZE(sched_exec_r6_measure_current_mask_names);
+				     mask++) {
+					sched_exec_r6_measure_configure_tree(fixture,
+									     64);
+					fixture->slot =
+						current_slots[current_index];
+					fixture->observation_valid = outcome == 1;
+					fixture->publication_burst = bursts[burst];
+					fixture->allowed_mask = mask == 0 ?
+						BIT_ULL(fixture->slot) :
+						mask == 1 ?
+						0xaaaaaaaaaaaaaaaaULL :
+						U64_MAX;
+					snprintf(cell.axes, sizeof(cell.axes),
+						 "current_slot=%u observation=%s publication_burst=%u mask=%s",
+						 fixture->slot,
+						 observation_names[outcome],
+						 fixture->publication_burst,
+						 mask_names[mask]);
+					rejected += sched_exec_r6_measure_run(test,
+									      &cell,
+									      &arrays);
+					rows++;
+				}
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 54U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=revoked_current_request_observation rows=%u rejected_cells=%u availability_only=1",
+		   rows, rejected);
+}
+
+static const char * const sched_exec_r6_measure_ownership_names[] = {
+	"empty",
+	"reader",
+	"task-ref",
+	"current",
+	"all",
+};
+
+static bool
+sched_exec_r6_measure_offline_terminal(struct sched_exec_r6_measure_fixture *fixture)
+{
+	unsigned int slot;
+
+	for (slot = 0; slot < SCHED_EXEC_R6_B_MAX; slot++) {
+		if (fixture->core.rq->slots[slot].contributors)
+			return false;
+	}
+
+	return !rcu_access_pointer(fixture->core.published) &&
+	       fixture->core.readers == 0 &&
+	       fixture->core.refs == 0 &&
+	       refcount_read(&fixture->core.descriptor.refs) == 0 &&
+	       !fixture->core.source_contribution &&
+	       !fixture->core.destination_contribution &&
+	       fixture->core.current_slot == SCHED_EXEC_R6_TEST_NO_SLOT &&
+	       fixture->core.rq->control.current_slot ==
+		       SCHED_EXEC_R6_TEST_NO_SLOT &&
+	       !fixture->core.task.contributing;
+}
+
+static void
+sched_exec_r6_measure_offline_prepare(struct sched_exec_r6_measure_cell *cell,
+				      bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	u32 active_slots = fixture->active_slots;
+	u16 current_slot = fixture->slot;
+	u32 ownership = fixture->ownership;
+
+	sched_exec_r6_measure_configure_tree(fixture, active_slots);
+	fixture->slot = current_slot;
+	fixture->ownership = ownership;
+	fixture->core.rq->control.accepting = true;
+	fixture->core.visible = true;
+	cpumask_set_cpu(fixture->core.rq->control.cpu,
+			&fixture->core.descriptor.allowed_cpus);
+	rcu_assign_pointer(fixture->core.published, &fixture->core.descriptor);
+	refcount_set(&fixture->core.descriptor.refs, 1);
+
+	if (ownership == 1 || ownership == 4) {
+		fixture->core.readers = 1;
+		refcount_inc(&fixture->core.descriptor.refs);
+	}
+	if (ownership == 2 || ownership == 4) {
+		fixture->core.refs++;
+		fixture->core.task.contributing = true;
+		fixture->core.rq->slots[fixture->core.task.slot].contributors++;
+	}
+	if (ownership == 3 || ownership == 4)
+		fixture->core.refs++;
+	fixture->core.current_slot = current_slot;
+	fixture->core.rq->control.current_slot = current_slot;
+	sched_exec_r6_measure_touch_ballast(fixture, active_slots * 8,
+					    ownership + treatment);
+}
+
+static struct sched_exec_r6_measure_sample
+sched_exec_r6_measure_offline_sample(struct sched_exec_r6_measure_cell *cell,
+				     bool treatment)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	struct sched_exec_r6_measure_sample sample = {};
+	unsigned long flags;
+	u64 start, drain_end;
+
+	sched_exec_r6_measure_lock_begin(fixture, &sample, &flags, &start);
+	if (treatment) {
+		sched_exec_r6_test_offline_hide_locked(&fixture->core);
+		sample.logical_operations = 3;
+	}
+	sample.state_valid = !treatment ||
+		(!fixture->core.rq->control.accepting &&
+		 !fixture->core.visible &&
+		 !cpumask_test_cpu(fixture->core.rq->control.cpu,
+				    &fixture->core.descriptor.allowed_cpus));
+	sched_exec_r6_measure_lock_end(fixture, &sample, flags, start);
+
+	if (!treatment)
+		return sample;
+
+	sched_exec_r6_test_offline_drain(&fixture->core);
+	drain_end = local_clock();
+	if (drain_end < start) {
+		sample.clock_error = true;
+		sample.availability_ns = 0;
+	} else {
+		sample.availability_ns = drain_end - start;
+	}
+	sample.state_valid &=
+		sched_exec_r6_measure_offline_terminal(fixture);
+
+	return sample;
+}
+
+static bool
+sched_exec_r6_measure_offline_preflight(struct sched_exec_r6_measure_cell *cell)
+{
+	struct sched_exec_r6_measure_fixture *fixture = cell->fixture;
+	unsigned long flags;
+	bool hidden;
+
+	sched_exec_r6_measure_offline_prepare(cell, true);
+	raw_spin_lock_irqsave(&fixture->core.lock, flags);
+	sched_exec_r6_test_offline_hide_locked(&fixture->core);
+	hidden = !fixture->core.rq->control.accepting &&
+		 !fixture->core.visible &&
+		 !cpumask_test_cpu(fixture->core.rq->control.cpu,
+				    &fixture->core.descriptor.allowed_cpus);
+	raw_spin_unlock_irqrestore(&fixture->core.lock, flags);
+	sched_exec_r6_test_offline_drain(&fixture->core);
+
+	return hidden && sched_exec_r6_measure_offline_terminal(fixture);
+}
+
+static void sched_exec_r6_measure_offline_case(struct kunit *test)
+{
+	static const char * const current_names[] = { "none", "0", "31", "63" };
+	static const u16 current_slots[] = {
+		SCHED_EXEC_R6_TEST_NO_SLOT, 0, 31, 63
+	};
+	struct sched_exec_r6_measure_fixture *fixture;
+	struct sched_exec_r6_measure_arrays arrays = {};
+	struct sched_exec_r6_measure_cell cell = {
+		.family = "offline_visibility_and_drain",
+		.prepare = sched_exec_r6_measure_offline_prepare,
+		.sample = sched_exec_r6_measure_offline_sample,
+		.preflight = sched_exec_r6_measure_offline_preflight,
+		.gate = SCHED_EXEC_R6_MEASURE_OFFLINE_GATE,
+		.expected_operations = 3,
+		.availability_required = true,
+	};
+	const u32 *active_values = sched_exec_r6_measure_active_slots;
+	const char * const *ownership_names =
+		sched_exec_r6_measure_ownership_names;
+	u32 active, current_index, ownership;
+	u32 rows = 0, rejected = 0;
+	int ret;
+
+	fixture = sched_exec_r6_measure_fixture_alloc(test);
+	KUNIT_ASSERT_NOT_NULL(test, fixture);
+	cell.fixture = fixture;
+	ret = sched_exec_r6_measure_arrays_init(test, &arrays);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	for (active = 0;
+	     active < ARRAY_SIZE(sched_exec_r6_measure_active_slots);
+	     active++) {
+		for (current_index = 0;
+		     current_index < ARRAY_SIZE(current_slots);
+		     current_index++) {
+			for (ownership = 0;
+			     ownership <
+				ARRAY_SIZE(sched_exec_r6_measure_ownership_names);
+			     ownership++) {
+				fixture->active_slots = active_values[active];
+				fixture->slot = current_slots[current_index];
+				fixture->ownership = ownership;
+				snprintf(cell.axes, sizeof(cell.axes),
+					 "active_slots=%u current_slot=%s ownership=%s",
+					 fixture->active_slots,
+					 current_names[current_index],
+					 ownership_names[ownership]);
+				rejected += sched_exec_r6_measure_run(test, &cell,
+								      &arrays);
+				rows++;
+			}
+		}
+	}
+
+	KUNIT_EXPECT_EQ(test, rows, 100U);
+	kunit_info(test,
+		   "R6_E4_SUMMARY family=offline_visibility_and_drain rows=%u rejected_cells=%u availability_only=1",
+		   rows, rejected);
+}
+
+static struct kunit_case sched_exec_r6_measure_test_cases[] = {
+	KUNIT_CASE(sched_exec_r6_measure_publication_case),
+	KUNIT_CASE(sched_exec_r6_measure_leaf_case),
+	KUNIT_CASE(sched_exec_r6_measure_aggregate_case),
+	KUNIT_CASE(sched_exec_r6_measure_candidate_case),
+	KUNIT_CASE(sched_exec_r6_measure_complete_case),
+	KUNIT_CASE(sched_exec_r6_measure_reconcile_case),
+	KUNIT_CASE(sched_exec_r6_measure_handoff_case),
+	KUNIT_CASE(sched_exec_r6_measure_current_case),
+	KUNIT_CASE(sched_exec_r6_measure_offline_case),
+	{}
+};
+
+static struct kunit_suite sched_exec_r6_measure_test_suite = {
+	.name = "sched_exec_lease_r6_measure",
+	.test_cases = sched_exec_r6_measure_test_cases,
+};
+
+kunit_test_suite(sched_exec_r6_measure_test_suite);
+#endif /* CONFIG_SCHED_EXEC_LEASE_R6_MEASURE_KUNIT_TEST */
 #endif /* CONFIG_SCHED_EXEC_LEASE_R6_KUNIT_TEST */
 #endif /* CONFIG_SCHED_EXEC_LEASE_R6_LAYOUT_PROBE */
 
